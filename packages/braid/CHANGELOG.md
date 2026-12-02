@@ -5,7 +5,7 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); this
 project is pre-1.0, so backwards-incompatible changes can land in a minor
 version bump.
 
-## [Unreleased]
+## [0.11.1] - 2026-12-02
 
 ### Added
 
