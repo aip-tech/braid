@@ -7,6 +7,7 @@ import {
 	type ProcessStatus,
 } from "./api.js";
 import { RestartIcon, StartIcon, StopIcon } from "./icons.js";
+import { ProcessUrl } from "./process-url.js";
 
 type TableViewProps = {
 	processes: ProcessStatus[];
@@ -53,6 +54,7 @@ export function TableView({
 								<a href={`#/process/${encodeURIComponent(process.name)}`}>
 									{process.name}
 								</a>
+								<ProcessUrl url={process.url} />
 								{rowError && <div class="row-error">{rowError}</div>}
 							</td>
 							<td>

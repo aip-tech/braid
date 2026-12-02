@@ -17,7 +17,23 @@ export type ProcessStatus = {
 	 *  hasn't restarted. Absent entirely when talking to a daemon running braid <0.9.5, which
 	 *  doesn't send this field at all. */
 	restartCount?: number;
+	/** The process's own `url` from its config, if it set one - where to open it. */
+	url?: string;
 };
+
+/**
+ * `url` if it's an http(s) address, safe to put in a link; otherwise undefined. A config value is
+ * the user's own, but a `javascript:` one would still run in this page if clicked.
+ */
+export function linkableUrl(url: string | undefined): string | undefined {
+	if (url === undefined) return undefined;
+	try {
+		const { protocol } = new URL(url);
+		return protocol === "http:" || protocol === "https:" ? url : undefined;
+	} catch {
+		return undefined;
+	}
+}
 
 /** The pid worth showing: the app's own, falling back to braid's wrapper's for an older daemon. */
 export function displayPid(process: ProcessStatus): string {

@@ -223,6 +223,21 @@ button:disabled {
 	font-size: 0.8rem;
 }
 
+.process-url {
+	display: block;
+	color: var(--muted);
+	font-size: 0.8rem;
+}
+
+a.process-url:hover {
+	color: var(--accent);
+}
+
+.detail-meta .process-url {
+	display: inline;
+	font-size: inherit;
+}
+
 .error {
 	background: var(--danger-bg);
 	color: var(--danger);

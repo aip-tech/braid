@@ -38,6 +38,8 @@ export default defineConfig({
 			watch: ["src/api.ts"],
 			ext: "ts",
 			readyPattern: "api listening",
+			// Shown as a link in `braid start`'s summary and in the dashboard.
+			url: "http://localhost:4002",
 			onRestart: { command: "tsx", args: ["src/note-restart.ts"] },
 		},
 		{
