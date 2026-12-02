@@ -55,7 +55,10 @@ export type SlotDeps = {
 		signal: AbortSignal,
 	): Promise<boolean>;
 	/** Starts watching the process's files; only called for a config that sets `watch`. */
-	watch?(onChange: () => void): { close(): Promise<void> };
+	watch?(
+		onChange: () => void,
+		onError: (error: Error) => void,
+	): { close(): Promise<void> };
 	/** A `braid: ...` notice: into the process's own log, `daemon.log`, or both. */
 	log(message: string, target?: "process" | "daemon" | "both"): void;
 	/** A plugin lifecycle event for this process. */
@@ -172,16 +175,21 @@ export function createSlot(config: ProcessConfig, deps: SlotDeps): Slot {
 		return new Promise((resolve) => waiters.push(resolve));
 	}
 
-	function settleFirstReady(timedOut: boolean): void {
+	function markFirstReady(): void {
 		firstReadySettled = true;
 		clearTimeout(firstReadyTimer);
+		firstReadyTimer = undefined;
+		resolveFirstReady();
+	}
+
+	function settleFirstReady(timedOut: boolean): void {
+		markFirstReady();
 		if (timedOut) {
 			deps.log(
 				`readyPattern never matched within ${readyTimeoutMs}ms; starting dependents anyway`,
 				"both",
 			);
 		}
-		resolveFirstReady();
 		// The first run's own readiness is the first-ready signal.
 		if (run && !run.restart && state === "starting") void afterReady(run);
 	}
@@ -200,7 +208,16 @@ export function createSlot(config: ProcessConfig, deps: SlotDeps): Slot {
 
 	function openWatcher(): void {
 		if (watcher || !deps.watch || !config.watch?.length) return;
-		watcher = deps.watch(() => onFilesChanged());
+		// Logged once: a watcher that's erroring tends to keep erroring.
+		let errorLogged = false;
+		watcher = deps.watch(
+			() => onFilesChanged(),
+			(error) => {
+				if (errorLogged) return;
+				errorLogged = true;
+				deps.log(`file watching failed: ${error.message}`, "both");
+			},
+		);
 	}
 
 	// --- Runs ------------------------------------------------------------------------------------
@@ -281,6 +298,8 @@ export function createSlot(config: ProcessConfig, deps: SlotDeps): Slot {
 			}
 		}
 		setState("running");
+		// A target stopped before its first run was ready (see beginStop) is first ready now.
+		if (!firstReadySettled) markFirstReady();
 		deps.notify({ type: "ready", restart: thisRun.restart });
 		settle();
 	}
@@ -518,28 +537,29 @@ export function createSlot(config: ProcessConfig, deps: SlotDeps): Slot {
 
 	// --- Stops -----------------------------------------------------------------------------------
 
-	/** Stops whatever is in flight - a restart's hooks, a run, a backoff - and the worker. */
+	/** Stops whatever is in flight - a restart's hooks, a run, a backoff - and the worker, all at
+	 *  once, so a hook that's slow to die doesn't add its kill window to the worker's own. */
 	async function haltEverything(): Promise<void> {
 		clearBackoff();
 		const hook = run?.hook;
 		cancelRun();
-		await hook;
 		const activeCycle = cycle;
-		if (activeCycle) {
-			activeCycle.abort.abort();
-			cycle = null;
-			await activeCycle.done;
-		}
+		activeCycle?.abort.abort();
+		cycle = null;
 		const live = conn;
-		if (live) {
-			await live.stop();
-			if (conn === live) conn = null;
-		}
+		await Promise.all([hook, activeCycle?.done, live?.stop()]);
+		if (conn === live) conn = null;
 		appPid = undefined;
 	}
 
 	function beginStop(): Promise<void> {
 		if (stopping) return stopping;
+		// A startAfter target stopped before its first run was ready: what waits on it keeps waiting
+		// until it's started and ready, rather than starting when the first run's timeout passes.
+		if (!firstReadySettled) {
+			clearTimeout(firstReadyTimer);
+			firstReadyTimer = undefined;
+		}
 		const live = conn;
 		if (live && (state === "running" || state === "starting")) {
 			deps.log("stopping (manual stop)");

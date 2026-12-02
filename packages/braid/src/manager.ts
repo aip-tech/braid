@@ -778,8 +778,8 @@ export async function runManager(
 				}),
 			...(config.watch?.length
 				? {
-						watch: (onChange: () => void) =>
-							watchProcess(config, processCwd, onChange),
+						watch: (onChange: () => void, onError: (error: Error) => void) =>
+							watchProcess(config, processCwd, onChange, onError),
 					}
 				: {}),
 			log: (message, target = "process") => {

@@ -287,9 +287,9 @@ export type PluginLifecycleEvent =
 			token: string;
 	  };
 
-/** Result of `PluginContext.stopProcess`/`restartProcess`: "unknown" means the name isn't
- * configured, or (for `stopProcess`) isn't currently running; "busy" means a restart is already
- * in progress for that name. */
+/** Result of `PluginContext.stopProcess`/`restartProcess`/`startProcess`: "unknown" means the name
+ * isn't configured, or (for `stopProcess`) isn't currently running; "busy" means the process is
+ * already being stopped, or the stack is shutting down. */
 export type ProcessActionResult = "ok" | "unknown" | "busy";
 
 /** Everything the daemon needs from the CLI's loaded config to run the stack. */
@@ -379,15 +379,18 @@ export type PluginContext = {
 	 * Stops one named process. Available to any plugin, not just core - a plugin can stop/restart
 	 * any configured process, not only ones it registered itself, the same trust level as any other
 	 * capability in `node_modules` gets, but worth knowing before wiring it up to something you
-	 * didn't write. Resolves "unknown" if `name` isn't configured or isn't currently running, "busy"
-	 * if a restart is already in progress for it, "ok" once fully stopped.
+	 * didn't write. A stop wins over a restart in progress, cancelling it and any hook it's running.
+	 * Resolves "unknown" if `name` isn't configured or isn't currently running, "busy" if the stack
+	 * is shutting down, "ok" once fully stopped.
 	 */
 	stopProcess(name: string): Promise<ProcessActionResult>;
 	/**
 	 * Stops and respawns one named process, then runs its `onRestart` hook (if any) and cascades to
 	 * `dependsOn` dependents exactly as a watch-triggered restart would. Can take a while to resolve
-	 * if `onRestart` keeps retrying (bounded by its own `retries`/`retryDelayMs`). Resolves "unknown"
-	 * if `name` isn't configured, "busy" if already restarting, "ok" once fully restarted.
+	 * if `onRestart` keeps retrying (bounded by its own `retries`/`retryDelayMs`). A restart requested
+	 * while one is already in progress is folded into it. Resolves "unknown" if `name` isn't
+	 * configured, "busy" if it's being stopped or the stack is shutting down, "ok" once the process
+	 * has come to rest (running, or stopped by a failing hook or a stop).
 	 */
 	restartProcess(name: string): Promise<ProcessActionResult>;
 	/**

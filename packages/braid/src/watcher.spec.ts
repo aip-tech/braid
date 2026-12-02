@@ -38,6 +38,7 @@ describe("watchProcess", () => {
 			() => {
 				changes++;
 			},
+			() => {},
 		);
 		await watcher.ready;
 	}

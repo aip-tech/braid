@@ -50,6 +50,7 @@ function harness(
 	const order: string[] = [];
 	let autoHooks: boolean | undefined = true;
 	let onChange: (() => void) | undefined;
+	let onWatchError: ((error: Error) => void) | undefined;
 	let watcherClosed = false;
 	let nextPid = 1000;
 
@@ -108,8 +109,9 @@ function harness(
 				if (autoHooks !== undefined) resolve(autoHooks);
 			});
 		},
-		watch(change) {
+		watch(change, error) {
 			onChange = change;
+			onWatchError = error;
 			return {
 				async close() {
 					watcherClosed = true;
@@ -143,6 +145,7 @@ function harness(
 			autoHooks = result;
 		},
 		change: () => onChange?.(),
+		watchError: (error: Error) => onWatchError?.(error),
 		watcherClosed: () => watcherClosed,
 		state: () => slot.snapshot().state,
 		messages: () => logs.map((entry) => entry.message),
@@ -296,6 +299,39 @@ describe("firstReady", () => {
 		expect(ready).toBe(false);
 		await vi.advanceTimersByTimeAsync(DEFAULT_READY_TIMEOUT_MS);
 		expect(ready).toBe(true);
+	});
+
+	it("keeps waiting when the target is stopped before it was ready, until it's started and ready", async () => {
+		const h = harness(
+			{ readyPattern: "^listening" },
+			{ isStartAfterTarget: true },
+		);
+		let ready = false;
+		void h.slot.firstReady.then(() => (ready = true));
+		h.slot.start("boot");
+		await h.slot.stop();
+		await vi.advanceTimersByTimeAsync(DEFAULT_READY_TIMEOUT_MS * 2);
+		expect(ready).toBe(false);
+		h.slot.start("user");
+		await flush();
+		h.current().send({ type: "output", stream: "stdout", text: "listening" });
+		await flush();
+		expect(ready).toBe(true);
+	});
+
+	it("settles once a restarted target gives up waiting on readyPattern", async () => {
+		const h = harness(
+			{ readyPattern: "^listening", readyTimeoutMs: 500 },
+			{ isStartAfterTarget: true },
+		);
+		let ready = false;
+		void h.slot.firstReady.then(() => (ready = true));
+		h.slot.start("boot");
+		await h.slot.stop();
+		h.slot.start("user");
+		await vi.advanceTimersByTimeAsync(500);
+		expect(ready).toBe(true);
+		expect(h.state()).toBe("running");
 	});
 
 	it("settles on a later run's match", async () => {
@@ -1062,6 +1098,25 @@ describe("shutdown", () => {
 });
 
 describe("edge cases", () => {
+	it("logs a file-watching error once, to both logs, and keeps running", async () => {
+		const h = harness({ watch: ["src"] });
+		h.slot.start("boot");
+		await flush();
+		h.watchError(new Error("EMFILE: too many open files"));
+		h.watchError(new Error("EMFILE: too many open files"));
+		expect(
+			h.logs.filter((entry) =>
+				entry.message.startsWith("file watching failed"),
+			),
+		).toEqual([
+			{
+				message: "file watching failed: EMFILE: too many open files",
+				target: "both",
+			},
+		]);
+		expect(h.state()).toBe("running");
+	});
+
 	it("copes with a worker that couldn't be forked at all", async () => {
 		const h = harness(
 			{},

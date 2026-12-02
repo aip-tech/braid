@@ -24,12 +24,14 @@ export type ProcessWatcher = {
 
 /**
  * Watches `config.watch` (resolved against `processCwd`, the process's own working directory) and
- * calls `onChange` once per burst of matching file changes.
+ * calls `onChange` once per burst of matching file changes. `onError` gets chokidar's own errors
+ * (EACCES, EMFILE) - without a listener, an EventEmitter throws them, taking the daemon down.
  */
 export function watchProcess(
 	config: ProcessConfig,
 	processCwd: string,
 	onChange: () => void,
+	onError: (error: Error) => void,
 ): ProcessWatcher {
 	// resolve(), not join(), so an already-absolute watch entry isn't mangled. Only ever called for
 	// a config that sets `watch`.
@@ -52,6 +54,7 @@ export function watchProcess(
 		// chokidar's own default (2000ms) is too slow for a prompt, reliable restart.
 		awaitWriteFinish: { stabilityThreshold: 300, pollInterval: 50 },
 	});
+	watcher.on("error", (error) => onError(error as Error));
 	const ready = new Promise<void>((resolveReady) =>
 		watcher.once("ready", () => resolveReady()),
 	);
