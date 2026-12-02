@@ -1,40 +1,21 @@
 import { spawn } from "node:child_process";
 import treeKill from "tree-kill";
 import { childEnv } from "./child-env.js";
-import { DEFAULT_STOP_TIMEOUT_MS, SIGKILL_EXIT_WAIT_MS } from "./defaults.js";
+import { DEFAULT_STOP_TIMEOUT_MS } from "./defaults.js";
 import { linePrefixer } from "./prefix.js";
-import type { ProcessConfig, WorkerStatusMessage } from "./types.js";
+import type { ProcessConfig } from "./types.js";
+import {
+	APP_CLOSE_WAIT_MS,
+	readWorkerSettings,
+	SIGKILL_EXIT_WAIT_MS,
+	sendStatus,
+	WORKER_CONFIG_ENV,
+	type WorkerStatus,
+} from "./worker-protocol.js";
 
 // A worker carries out exactly one run of its app (see GLOSSARY.md, and ADR 0001 for why): spawn
 // it, forward its output, report its pid and how it exited, stop it on request. Restarts, watching
 // and hooks all live in the daemon's slot for this process.
-
-export { SIGKILL_EXIT_WAIT_MS };
-
-/** How long to keep reading the app's output after it exits, waiting for its pipes to close - a
- *  grandchild (pnpm's own child, say) can hold them open indefinitely. */
-export const APP_CLOSE_WAIT_MS = 500;
-
-/** Reads and parses this fork's `BRAID_CONFIG` env var - the one process this worker runs, passed
- *  by the daemon rather than re-read from disk (see `daemon.ts`'s `loadInput` for the same
- *  reasoning: a config file can be arbitrary JS/TS, not just data). */
-export function loadConfig(): ProcessConfig {
-	const raw = process.env.BRAID_CONFIG;
-	if (!raw) {
-		throw new Error("braid worker started without BRAID_CONFIG");
-	}
-	return JSON.parse(raw) as ProcessConfig;
-}
-
-// process.send() only queues the write; calling process.exit() right after can drop the message
-// before it flushes to the parent, so exiting is deferred to this callback.
-function send(message: WorkerStatusMessage, onSent: () => void): void {
-	if (process.send) {
-		process.send(message, () => onSent());
-	} else {
-		onSent();
-	}
-}
 
 /** Resolves once everything already written to `stream` has been handed to the OS - on macOS a
  *  pipe write is asynchronous, and process.exit() would drop whatever is still queued. */
@@ -43,10 +24,7 @@ function drained(stream: NodeJS.WriteStream, open: boolean): Promise<void> {
 	return new Promise((resolve) => stream.write("", () => resolve()));
 }
 
-type ExitReport = Omit<
-	Extract<WorkerStatusMessage, { type: "exit" }>,
-	"source" | "type"
->;
+type ExitReport = Omit<Extract<WorkerStatus, { type: "exit" }>, "type">;
 
 export type WorkerHandle = {
 	/**
@@ -59,10 +37,10 @@ export type WorkerHandle = {
 	fatal(error: unknown): void;
 };
 
-export function runWorker(config: ProcessConfig): WorkerHandle {
-	// A separate env var rather than a field on ProcessConfig itself - it's a global logs setting,
-	// not something an individual process's own config carries.
-	const timestamps = process.env.BRAID_LOG_TIMESTAMPS === "1";
+export function runWorker(
+	config: ProcessConfig,
+	timestamps = false,
+): WorkerHandle {
 	// Cleared once the daemon is gone (see the "disconnect" handler below): stdout/stderr are
 	// pipes to it, so every write after that point could only fail.
 	let outputOpen = true;
@@ -109,9 +87,7 @@ export function runWorker(config: ProcessConfig): WorkerHandle {
 			drained(process.stdout, outputOpen),
 			drained(process.stderr, outputOpen),
 		]);
-		send({ source: "braid-worker", type: "exit", ...message }, () =>
-			process.exit(0),
-		);
+		sendStatus({ type: "exit", ...message }, () => process.exit(0));
 	}
 
 	function exitsWithin(ms: number): Promise<boolean> {
@@ -167,7 +143,7 @@ export function runWorker(config: ProcessConfig): WorkerHandle {
 	});
 	if (typeof app.pid === "number") {
 		appPid = app.pid;
-		send({ source: "braid-worker", type: "app", pid: app.pid }, () => {});
+		sendStatus({ type: "app", pid: app.pid }, () => {});
 	}
 	app.stdout?.on("data", (chunk: Buffer) => stdoutPrefixer.write(chunk));
 	app.stderr?.on("data", (chunk: Buffer) => stderrPrefixer.write(chunk));
@@ -232,8 +208,9 @@ export function runWorker(config: ProcessConfig): WorkerHandle {
 // Exercised through a real forked process (worker-channel.spec.ts, manager.spec.ts), not
 // unit-tested directly.
 /* istanbul ignore next */
-if (process.env.BRAID_CONFIG) {
-	const worker = runWorker(loadConfig());
+if (process.env[WORKER_CONFIG_ENV]) {
+	const { config, timestamps } = readWorkerSettings(process.env);
+	const worker = runWorker(config, timestamps);
 	process.on("uncaughtException", worker.fatal);
 	process.on("unhandledRejection", worker.fatal);
 }

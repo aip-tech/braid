@@ -16,7 +16,4 @@ export const DEFAULT_MIN_UPTIME_MS = 1000;
 /** Ceiling on a single autoRestart backoff wait - a backstop against a pathological
  *  restartDelayMs producing multi-minute waits, not user-configurable. */
 export const DEFAULT_MAX_RESTART_DELAY_MS = 10_000;
-/** How long to keep waiting for an exit after SIGKILL before giving up on ever seeing one - a lost
- *  exit event must not hang a stop (or every later restart) forever. */
-export const SIGKILL_EXIT_WAIT_MS = 2000;
 export const DEFAULT_READY_TIMEOUT_MS = 10_000;

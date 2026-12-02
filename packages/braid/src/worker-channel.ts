@@ -4,8 +4,13 @@ import { StringDecoder } from "node:string_decoder";
 import { childEnv } from "./child-env.js";
 import { siblingModulePath, sourceExecArgv } from "./module-path.js";
 import { appLineText } from "./prefix.js";
-import { killPid, stopChild, workerStopTimeoutMs } from "./stop-child.js";
-import type { ProcessConfig, WorkerStatusMessage } from "./types.js";
+import { killPid, stopChild } from "./stop-child.js";
+import type { ProcessConfig } from "./types.js";
+import {
+	parseStatus,
+	workerEnv,
+	workerStopTimeoutMs,
+} from "./worker-protocol.js";
 
 /** How one app run ended, as its worker reported it. */
 export type AppExit = {
@@ -64,17 +69,6 @@ export const OUTPUT_DRAIN_TIMEOUT_MS = 1000;
 
 const WORKER_PATH = siblingModulePath(import.meta.url, "worker");
 
-/** Guards against any stray IPC message that isn't braid's own worker->daemon protocol. */
-function isWorkerStatusMessage(
-	message: unknown,
-): message is WorkerStatusMessage {
-	return (
-		typeof message === "object" &&
-		message !== null &&
-		(message as { source?: unknown }).source === "braid-worker"
-	);
-}
-
 /** Splits a stream's chunks into whole lines of app text (see appLineText). */
 function appTextLines(
 	name: string,
@@ -113,8 +107,7 @@ export function createWorkerSpawner({
 			cwd: config.cwd ? join(baseCwd, config.cwd) : baseCwd,
 			env: {
 				...childEnv(process.env, config.env),
-				BRAID_CONFIG: JSON.stringify(config),
-				BRAID_LOG_TIMESTAMPS: timestamps ? "1" : "",
+				...workerEnv(config, timestamps),
 			},
 			execArgv: sourceExecArgv(import.meta.url),
 			stdio: ["ignore", "pipe", "pipe", "ipc"],
@@ -141,18 +134,19 @@ export function createWorkerSpawner({
 			stderrLines(chunk);
 		});
 		child.on("message", (message: unknown) => {
+			const status = parseStatus(message);
 			// istanbul ignore if -- worker.ts, the only sender on this channel, sends nothing else.
-			if (!isWorkerStatusMessage(message)) return;
-			if (message.type === "app") {
-				appPid = message.pid;
-				onEvent({ type: "appStarted", pid: message.pid });
+			if (!status) return;
+			if (status.type === "app") {
+				appPid = status.pid;
+				onEvent({ type: "appStarted", pid: status.pid });
 				return;
 			}
 			report = {
-				code: message.code,
-				signal: message.signal,
-				...(message.spawnError ? { spawnError: message.spawnError } : {}),
-				...(message.stoppedBySignal ? { stoppedBySignal: true } : {}),
+				code: status.code,
+				signal: status.signal,
+				...(status.spawnError ? { spawnError: status.spawnError } : {}),
+				...(status.stoppedBySignal ? { stoppedBySignal: true } : {}),
 			};
 		});
 		// istanbul ignore next -- forking this same already-running Node executable essentially

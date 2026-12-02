@@ -2,19 +2,14 @@ import type { ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { colorize } from "./prefix.js";
-import type { ProcessConfig } from "./types.js";
 
 vi.mock("node:child_process", () => ({ spawn: vi.fn() }));
 vi.mock("tree-kill", () => ({ default: vi.fn() }));
 
 import { spawn } from "node:child_process";
 import treeKill from "tree-kill";
-import {
-	APP_CLOSE_WAIT_MS,
-	loadConfig,
-	runWorker,
-	SIGKILL_EXIT_WAIT_MS,
-} from "./worker.js";
+import { runWorker } from "./worker.js";
+import { APP_CLOSE_WAIT_MS, SIGKILL_EXIT_WAIT_MS } from "./worker-protocol.js";
 
 type FakeChild = EventEmitter & {
 	pid: number;
@@ -36,27 +31,6 @@ type SpawnCall = {
 	options: Record<string, unknown>;
 	child: FakeChild;
 };
-
-describe("loadConfig", () => {
-	const original = process.env.BRAID_CONFIG;
-	afterEach(() => {
-		if (original === undefined) delete process.env.BRAID_CONFIG;
-		else process.env.BRAID_CONFIG = original;
-	});
-
-	it("throws a clear error when BRAID_CONFIG is unset", () => {
-		delete process.env.BRAID_CONFIG;
-		expect(() => loadConfig()).toThrow(
-			"braid worker started without BRAID_CONFIG",
-		);
-	});
-
-	it("parses the JSON payload into a ProcessConfig", () => {
-		const config: ProcessConfig = { name: "web", command: "node" };
-		process.env.BRAID_CONFIG = JSON.stringify(config);
-		expect(loadConfig()).toEqual(config);
-	});
-});
 
 describe("runWorker", () => {
 	let nextPid: number;
@@ -102,7 +76,6 @@ describe("runWorker", () => {
 			[process.stdout, process.stdout.listeners("error")],
 			[process.stderr, process.stderr.listeners("error")],
 		];
-		delete process.env.BRAID_LOG_TIMESTAMPS;
 		// mockImplementation() below only sets what a mock *does* - it doesn't reset .mock.calls.
 		vi.clearAllMocks();
 
@@ -236,9 +209,8 @@ describe("runWorker", () => {
 			expect(stdoutWrites.join("")).toBe(`${colorize("[web]", "blue")} hi\n`);
 		});
 
-		it("prepends a timestamp to every line when BRAID_LOG_TIMESTAMPS=1", () => {
-			process.env.BRAID_LOG_TIMESTAMPS = "1";
-			runWorker({ name: "web", command: "node" });
+		it("prepends a timestamp to every line when asked to", () => {
+			runWorker({ name: "web", command: "node" }, true);
 			lastChild().stdout.emit("data", Buffer.from("hello\n"));
 			expect(stdoutWrites[0]).toMatch(/\d{2}:\d{2}:\d{2}\.\d{3}/);
 			expect(stdoutWrites[0]).toContain(

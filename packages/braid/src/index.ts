@@ -17,5 +17,4 @@ export type {
 	ProcessConfig,
 	RouteHandler,
 	UpgradeHandler,
-	WorkerStatusMessage,
 } from "./types.js";
