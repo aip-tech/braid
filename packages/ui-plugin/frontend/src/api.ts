@@ -7,6 +7,9 @@ export type ProcessStatus = {
 	 *  and when talking to a braid daemon older than 0.10. */
 	appPid?: number;
 	alive: boolean;
+	/** False while it's starting: running, but its `readyPattern` hasn't matched yet. Absent from a
+	 *  braid daemon older than 0.11.1. */
+	ready?: boolean;
 	/** Absent for a configured process that has never been started (`autoStart: false`). */
 	startedAt?: string;
 	/** Percent of one CPU core. Absent until the daemon's first sample, or while stopped. */
@@ -41,6 +44,15 @@ export function linkableUrl(url: string | undefined): string | undefined {
 	} catch {
 		return undefined;
 	}
+}
+
+export type ProcessState = "running" | "starting" | "stopped" | "not started";
+
+/** What the status badge says: "starting" while a running process hasn't said it's ready, and
+ *  "not started" for one that has never run (distinct from "stopped", which ran and exited). */
+export function processState(process: ProcessStatus): ProcessState {
+	if (process.alive) return process.ready === false ? "starting" : "running";
+	return process.startedAt === undefined ? "not started" : "stopped";
 }
 
 /** The pid worth showing: the app's own, falling back to braid's wrapper's for an older daemon. */

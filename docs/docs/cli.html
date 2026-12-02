@@ -69,9 +69,12 @@ braid start report                 # start one process in the running stack</cod
 braid status --json</code></pre>
 					<pre><code class="nohighlight">● api  pid 40214  running  cpu 1.8%  mem 182.4 MB  restarts 2  up 14m 3s  ports 4000, 9229
 ● web  pid 40215  running  cpu 0.4%  mem 96.1 MB  restarts 0  up 14m 3s  ports 3000
+◐ worker  pid 40216  starting  up 4s
 ○ report  not started</code></pre>
 					<p>
-						Shows each process as running, stopped, or not started. Uptime counts
+						Shows each process as running, starting, stopped, or not started. A process
+						with a <code>readyPattern</code> shows as starting until a line of its
+						output matches it. Uptime counts
 						from its last start or restart. <code>ports</code> lists the TCP ports the
 						app and anything it started are listening on (not on Windows).
 						<code>--json</code> prints the same data as a JSON array, for scripts and

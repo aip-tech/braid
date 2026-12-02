@@ -370,3 +370,24 @@ describe("TableView ports column", () => {
 		expect(cellUnder("Name").textContent).toBe("api");
 	});
 });
+
+describe("TableView starting", () => {
+	it("shows a running process whose readyPattern hasn't matched as starting", () => {
+		renderRow({ ready: false });
+		const badge = cellUnder("Status").querySelector(".badge") as HTMLElement;
+		expect(badge.textContent).toBe("starting");
+		expect(badge.classList.contains("status-starting")).toBe(true);
+	});
+
+	it("shows running once it's ready, or from a daemon that doesn't say", () => {
+		renderRow({ ready: true });
+		expect(cellUnder("Status").textContent).toBe("running");
+		renderRow({});
+		expect(cellUnder("Status").textContent).toBe("running");
+	});
+
+	it("doesn't call a stopped process starting", () => {
+		renderRow({ alive: false, ready: false });
+		expect(cellUnder("Status").textContent).toBe("stopped");
+	});
+});

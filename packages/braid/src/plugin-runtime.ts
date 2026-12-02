@@ -13,6 +13,7 @@ export type WorkerSnapshot = {
 	pid: number | undefined;
 	appPid?: number;
 	alive: boolean;
+	ready: boolean;
 	startedAt?: string;
 	cpu?: number;
 	memory?: number;

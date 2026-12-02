@@ -10,6 +10,8 @@
 	--danger-bg: #fee2e2;
 	--ok: #15803d;
 	--ok-bg: #dcfce7;
+	--warn: #a16207;
+	--warn-bg: #fef3c7;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -24,6 +26,8 @@
 		--danger-bg: #3a1414;
 		--ok: #4ade80;
 		--ok-bg: #0f2a1a;
+		--warn: #fbbf24;
+		--warn-bg: #3a2a08;
 	}
 }
 
@@ -154,6 +158,11 @@ th {
 .badge-status.status-running {
 	background: var(--ok-bg);
 	color: var(--ok);
+}
+
+.badge-status.status-starting {
+	background: var(--warn-bg);
+	color: var(--warn);
 }
 
 .badge-status.status-stopped {

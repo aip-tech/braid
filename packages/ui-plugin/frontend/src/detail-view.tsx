@@ -12,6 +12,7 @@ import { BackIcon, RestartIcon, StartIcon, StopIcon } from "./icons.js";
 import { LogPane } from "./log-pane.js";
 import { ProcessUrl } from "./process-url.js";
 import { Sparkline } from "./sparkline.js";
+import { StatusBadge } from "./status-badge.js";
 
 type DetailViewProps = {
 	name: string;
@@ -48,19 +49,13 @@ export function DetailView({
 			<div class="detail-toolbar">
 				<div class="detail-heading">
 					<h1>{name}</h1>
-					<span
-						class={`badge badge-status ${process?.alive ? "status-running" : "status-stopped"}`}
-					>
-						{process
-							? process.alive
-								? "running"
-								: neverStarted
-									? "not started"
-									: "stopped"
-							: statusLoaded
-								? "unknown"
-								: ""}
-					</span>
+					{process ? (
+						<StatusBadge process={process} />
+					) : (
+						<span class="badge badge-status status-stopped">
+							{statusLoaded ? "unknown" : ""}
+						</span>
+					)}
 				</div>
 				<div class="detail-meta">
 					{process?.url !== undefined && (

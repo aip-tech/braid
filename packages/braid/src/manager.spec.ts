@@ -759,6 +759,7 @@ describe("runManager plugin support", () => {
 		memory?: number;
 		restartCount?: number;
 		url?: string;
+		ready?: boolean;
 	};
 
 	/** Polls /api/status until `predicate` matches, returning the body that satisfied it. */
@@ -808,6 +809,37 @@ describe("runManager plugin support", () => {
 		await stopFromPidfile(pidfilePath);
 		await managerPromise;
 	}, 10000);
+
+	it("reports a process as not ready until its readyPattern matches", async () => {
+		const managerPromise = runManager(
+			[
+				{
+					name: "slow",
+					command: "node",
+					args: [join(FIXTURES, "slow-start.js"), "1500"],
+					readyPattern: "ready-marker",
+				},
+				keepAliveConfig("plain"),
+			],
+			pidfilePath,
+		);
+		await waitFor(() => existsSync(pidfilePath));
+		const pidfile = pidfileAt(pidfilePath);
+		const early = await waitForStatus(pidfile, (body) =>
+			body.every((entry) => entry.alive),
+		);
+		expect(early.find((entry) => entry.name === "slow")?.ready).toBe(false);
+		// No readyPattern: ready as soon as it's running.
+		expect(early.find((entry) => entry.name === "plain")?.ready).toBe(true);
+		await waitForStatus(
+			pidfile,
+			(body) => body.find((entry) => entry.name === "slow")?.ready === true,
+			{ timeoutMs: 8000 },
+		);
+
+		await stopFromPidfile(pidfilePath);
+		await managerPromise;
+	}, 15000);
 
 	it("polls cpu/memory and surfaces them on /api/status, clearing them once stopped", async () => {
 		const configs = [keepAliveConfig("solo")];
@@ -2097,6 +2129,7 @@ describe("runManager autoStart", () => {
 			name: "cron",
 			pid: undefined,
 			alive: false,
+			ready: false,
 			restartCount: 0,
 		});
 

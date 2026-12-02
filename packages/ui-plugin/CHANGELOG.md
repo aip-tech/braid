@@ -5,6 +5,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project is pre-1.0, so backwards-incompatible changes can land in a
 minor version bump.
 
+## [Unreleased]
+
+### Added
+
+- An amber "starting" badge for a process that's running but hasn't
+  printed its `readyPattern` yet, in the table and the detail view.
+  Needs braid 0.11.1 to see it; with 0.11.0 such a process shows as
+  running, as before.
+
 ## [0.8.0] - 2026-12-02
 
 Requires `@aip-tech/braid` 0.11.0 or later.

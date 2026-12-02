@@ -357,6 +357,9 @@ export type PluginContext = {
 		 *  spawn is reported, while it's stopped, and when talking to braid <0.10. */
 		appPid?: number;
 		alive: boolean;
+		/** Whether it's running and has said it's ready: its `readyPattern` has matched since it last
+		 *  started, or it has none. False while it's starting, and when it isn't running. */
+		ready: boolean;
 		/** Absent for a configured process that has never been forked yet (`autoStart: false`, not yet started). */
 		startedAt?: string;
 		/** Percent of one CPU core used by the app and every process it started, sampled every

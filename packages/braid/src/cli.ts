@@ -410,8 +410,16 @@ type StartupSummaryRow = {
 	pid: number | undefined;
 	appPid?: number;
 	alive: boolean;
+	/** False while it's starting: its readyPattern hasn't matched yet. */
+	ready?: boolean;
 	url?: string;
 };
+
+/** ● running, ◐ starting (running, but its readyPattern hasn't matched yet), ○ not running. */
+function stateSymbol(row: { alive: boolean; ready?: boolean }): string {
+	if (!row.alive) return "○";
+	return row.ready === false ? "◐" : "●";
+}
 
 /** Prints the one-time post-`start` summary block: a header ("N processes running") and one line
  *  per configured process, sorted by name for a stable, scannable order (matching every other
@@ -421,12 +429,17 @@ function printStartupSummary(
 	managerPid: number,
 	rows: StartupSummaryRow[],
 ): void {
-	const aliveCount = rows.filter((row) => row.alive).length;
+	const starting = rows.filter(
+		(row) => row.alive && row.ready === false,
+	).length;
+	const running = rows.filter((row) => row.alive).length - starting;
 	console.log(
-		`${braidTag()} ${aliveCount} process${aliveCount === 1 ? "" : "es"} running (pid ${managerPid})`,
+		starting > 0
+			? `${braidTag()} ${running} running, ${starting} starting (pid ${managerPid})`
+			: `${braidTag()} ${running} process${running === 1 ? "" : "es"} running (pid ${managerPid})`,
 	);
 	for (const row of [...rows].sort((a, b) => a.name.localeCompare(b.name))) {
-		const parts = [`  ${row.alive ? "●" : "○"} ${row.name}`];
+		const parts = [`  ${stateSymbol(row)} ${row.name}`];
 		if (row.url) parts.push(row.url);
 		// The app's own pid when the daemon knows it - the one worth attaching a debugger to or
 		// looking up in a process monitor - otherwise braid's wrapper's.
@@ -704,8 +717,13 @@ async function runStatusCommand(
 		const ports = status.ports?.length
 			? `  ports ${status.ports.join(", ")}`
 			: "";
+		const state = !status.alive
+			? "stopped"
+			: status.ready === false
+				? "starting"
+				: "running";
 		console.log(
-			`${status.alive ? "●" : "○"} ${status.name}  pid ${status.appPid ?? status.pid}  ${status.alive ? "running" : "stopped"}${cpu}${memory}${restarts}${uptime}${ports}`,
+			`${stateSymbol(status)} ${status.name}  pid ${status.appPid ?? status.pid}  ${state}${cpu}${memory}${restarts}${uptime}${ports}`,
 		);
 	}
 	return 0;
