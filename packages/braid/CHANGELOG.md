@@ -5,6 +5,18 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); this
 project is pre-1.0, so backwards-incompatible changes can land in a minor
 version bump.
 
+## [Unreleased]
+
+### Added
+
+- A process with a `readyPattern` shows as starting, not running, until
+  a line of its output matches it, on every start and restart, whether
+  or not anything waits on it. `braid status` shows `◐ ... starting`,
+  the startup summary counts it ("3 running, 1 starting"), and
+  `/api/status`, `braid status --json` and plugins' `getProcesses()`
+  gain `ready`. If the pattern never matches, it stays starting, even
+  once braid has stopped waiting for it.
+
 ## [0.11.0] - 2026-12-02
 
 Every way a process restarts (a manual restart, a `dependsOn` cascade, a

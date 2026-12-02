@@ -444,3 +444,25 @@ describe("DetailView ports", () => {
 		expect(renderDetail([]).textContent).toMatch(/^PID/);
 	});
 });
+
+describe("DetailView starting", () => {
+	it("shows starting until the process is ready", () => {
+		act(() =>
+			render(
+				<DetailView
+					name="api"
+					process={makeProcess({ ready: false })}
+					statusLoaded={true}
+					history={[]}
+					pending={new Set()}
+					rowErrors={new Map()}
+					onAction={() => {}}
+				/>,
+				container,
+			),
+		);
+		const badge = container.querySelector(".badge-status") as HTMLElement;
+		expect(badge.textContent).toBe("starting");
+		expect(badge.classList.contains("status-starting")).toBe(true);
+	});
+});

@@ -62,6 +62,7 @@
 							<tbody>
 								<tr><td><code>name</code></td><td><code>string</code></td><td>The process's name.</td></tr>
 								<tr><td><code>alive</code></td><td><code>boolean</code></td><td>Whether it's running.</td></tr>
+								<tr><td><code>ready</code></td><td><code>boolean</code></td><td>Whether it's running and ready: its <code>readyPattern</code> has matched since it last started, or it has none. False while it's starting.</td></tr>
 								<tr><td><code>pid</code></td><td><code>number?</code></td><td>braid's wrapper process for its current or last run. Absent before its first start.</td></tr>
 								<tr><td><code>appPid</code></td><td><code>number?</code></td><td>The app itself, while it's running.</td></tr>
 								<tr><td><code>startedAt</code></td><td><code>string?</code></td><td>ISO time its current or last run started. Every restart resets it.</td></tr>

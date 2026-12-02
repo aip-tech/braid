@@ -68,6 +68,9 @@ export type SlotSnapshot = {
 	startedAt?: string;
 	restartCount: number;
 	everSpawned: boolean;
+	/** Whether the current run's app has said it's ready: its `readyPattern` has matched, or it
+	 *  has none. Status shows a run that isn't as "starting". */
+	ready: boolean;
 };
 
 export type Slot = {
@@ -97,6 +100,9 @@ type Run = {
 	abort: AbortController;
 	/** Set while this run waits on `readyPattern` after a restart. */
 	awaitingReady: boolean;
+	/** Whether this run's app has matched `readyPattern` (always, with none) - watched for every
+	 *  run, whether or not anything waits on it. */
+	ready: boolean;
 	readyTimer?: NodeJS.Timeout;
 	/** This run's onRestart hook while it runs, so a stop or shutdown can wait for it to exit. */
 	hook?: Promise<boolean>;
@@ -218,6 +224,7 @@ export function createSlot(config: ResolvedProcess, deps: SlotDeps): Slot {
 			restart,
 			abort: new AbortController(),
 			awaitingReady: false,
+			ready: !readyPattern,
 		};
 		run = thisRun;
 		setState("starting");
@@ -310,6 +317,7 @@ export function createSlot(config: ResolvedProcess, deps: SlotDeps): Slot {
 			case "output":
 				// The app's own colors would otherwise sit between the words a pattern looks for.
 				if (!readyPattern?.test(stripAnsi(event.text))) return;
+				thisRun.ready = true;
 				if (!firstReadySettled && firstStartWaits) settleFirstReady(false);
 				if (thisRun.awaitingReady && run === thisRun) {
 					thisRun.awaitingReady = false;
@@ -703,6 +711,7 @@ export function createSlot(config: ResolvedProcess, deps: SlotDeps): Slot {
 				startedAt,
 				restartCount,
 				everSpawned,
+				ready: run?.ready ?? false,
 			};
 		},
 	};

@@ -9,6 +9,7 @@ import {
 } from "./api.js";
 import { RestartIcon, StartIcon, StopIcon } from "./icons.js";
 import { ProcessUrl } from "./process-url.js";
+import { StatusBadge } from "./status-badge.js";
 
 type TableViewProps = {
 	processes: ProcessStatus[];
@@ -75,15 +76,7 @@ export function TableView({
 									<span class="badge badge-pid">{displayPid(process)}</span>
 								</td>
 								<td>
-									<span
-										class={`badge badge-status ${process.alive ? "status-running" : "status-stopped"}`}
-									>
-										{process.alive
-											? "running"
-											: neverStarted
-												? "not started"
-												: "stopped"}
-									</span>
+									<StatusBadge process={process} />
 								</td>
 								<td class="stat-cell">
 									{process.cpu !== undefined ? formatCpu(process.cpu) : "–"}

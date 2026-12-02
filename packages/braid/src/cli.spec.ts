@@ -1718,7 +1718,7 @@ describe("runCli, with a stand-in daemon client", () => {
 		return { connect: () => fake, calls };
 	}
 
-	it("prints one line per process for status: running, stopped and never started", async () => {
+	it("prints one line per process for status: running, starting, stopped and never started", async () => {
 		const { connect } = client({
 			status: async () => [
 				{
@@ -1731,6 +1731,14 @@ describe("runCli, with a stand-in daemon client", () => {
 					memory: 3 * 1024 * 1024,
 					restartCount: 1,
 					ports: [3000, 9229],
+					ready: true,
+				},
+				{
+					name: "web",
+					pid: 30,
+					alive: true,
+					ready: false,
+					startedAt: new Date().toISOString(),
 				},
 				{ name: "worker", pid: 20, alive: false },
 				{ name: "cron", pid: undefined, alive: false },
@@ -1739,6 +1747,7 @@ describe("runCli, with a stand-in daemon client", () => {
 		expect(await runCli(["status"], tmpDir, { connect })).toBe(0);
 		expect(logged).toEqual([
 			"● api  pid 11  running  cpu 2.5%  mem 3.0 MB  restarts 1  up 0s  ports 3000, 9229",
+			"◐ web  pid 30  starting  up 0s",
 			"○ worker  pid 20  stopped",
 			"○ cron  not started",
 		]);
@@ -1821,6 +1830,23 @@ describe("runCli, with a stand-in daemon client", () => {
 		expect(await runCli(["logs", "nope"], tmpDir, refusing)).toBe(1);
 		expect(errors).toEqual([expect.stringContaining("404 Unknown process")]);
 	});
+
+	it("counts a process whose readyPattern hasn't matched as starting in the startup summary", async () => {
+		writeFileSync(
+			join(tmpDir, "braid.config.ts"),
+			`export default [
+	{ name: "api", command: "node", args: ["-e", "setTimeout(() => {}, 300)"] },
+	{ name: "web", command: "node", args: ["-e", "setTimeout(() => {}, 300)"], readyPattern: "never printed" },
+];\n`,
+		);
+		const { connect } = client({ running: false });
+		expect(await runCli(["start", "--foreground"], tmpDir, { connect })).toBe(
+			0,
+		);
+		expect(logged[0]).toMatch(/1 running, 1 starting \(pid \d+\)$/);
+		expect(logged[1]).toMatch(/^ {2}● api {2}pid \d+$/);
+		expect(logged[2]).toMatch(/^ {2}◐ web {2}pid \d+$/);
+	}, 15000);
 
 	it("reports a refused follow in the foreground, but stays quiet when the daemon has just gone", async () => {
 		writeFileSync(

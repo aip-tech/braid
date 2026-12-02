@@ -21,6 +21,9 @@ export type LiveProcessStatus = {
 	/** The app's own pid (not braid's wrapper) - only a live daemon knows it. */
 	appPid?: number;
 	alive: boolean;
+	/** Whether it has said it's ready (its `readyPattern` has matched, or it has none). Absent when
+	 *  falling back to the plain pidfile, and from a daemon older than 0.11.1. */
+	ready?: boolean;
 	/** Absent for a configured process that has never been started (`autoStart: false`). */
 	startedAt?: string;
 	cpu?: number;

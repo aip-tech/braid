@@ -1220,3 +1220,54 @@ describe("edge cases", () => {
 
 // Keeps the Slot type import honest for the reader: these tests drive only the public interface.
 export type { Slot };
+
+describe("each run's readiness", () => {
+	async function started(config: Partial<ProcessConfig> = {}) {
+		const h = harness(config);
+		h.slot.start("boot");
+		await flush();
+		return h;
+	}
+	const say = (h: ReturnType<typeof harness>, text: string) =>
+		h.current().send({ type: "output", stream: "stdout", text });
+
+	it("is ready as soon as it starts when there's no readyPattern", async () => {
+		const h = await started();
+		expect(h.slot.snapshot().ready).toBe(true);
+	});
+
+	it("isn't ready until readyPattern matches, even on a first start nothing waits on", async () => {
+		const h = await started({ readyPattern: "^listening" });
+		expect(h.state()).toBe("running");
+		expect(h.slot.snapshot().ready).toBe(false);
+		say(h, "booting");
+		await flush();
+		expect(h.slot.snapshot().ready).toBe(false);
+		say(h, "listening on 3000");
+		await flush();
+		expect(h.slot.snapshot().ready).toBe(true);
+	});
+
+	it("starts again from not ready on each restart", async () => {
+		const h = await started({ readyPattern: "^listening" });
+		say(h, "listening on 3000");
+		await flush();
+		h.slot.restart();
+		await flush();
+		expect(h.slot.snapshot().ready).toBe(false);
+		say(h, "listening on 3000");
+		await flush();
+		expect(h.slot.snapshot().ready).toBe(true);
+	});
+
+	it("stays not ready when the pattern never matches, even once braid proceeds anyway", async () => {
+		const h = await started({
+			readyPattern: "^listening",
+			readyTimeoutMs: 300,
+		});
+		h.slot.restart();
+		await vi.advanceTimersByTimeAsync(300);
+		expect(h.state()).toBe("running");
+		expect(h.slot.snapshot().ready).toBe(false);
+	});
+});

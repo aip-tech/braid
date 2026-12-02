@@ -157,6 +157,7 @@ export async function runManager(
 		state: "notStarted",
 		restartCount: 0,
 		everSpawned: false,
+		ready: false,
 	};
 	function snapshotOf(name: string): SlotSnapshot {
 		return slots.get(name)?.snapshot() ?? NOT_YET_CREATED;
@@ -194,6 +195,7 @@ export async function runManager(
 					name: config.name,
 					pid: undefined,
 					alive: false,
+					ready: false,
 					restartCount,
 					...(config.url ? { url: config.url } : {}),
 				};
@@ -207,6 +209,7 @@ export async function runManager(
 				pid: snapshot.workerPid,
 				...(appPid !== undefined ? { appPid } : {}),
 				alive,
+				ready: alive && snapshot.ready,
 				startedAt: snapshot.startedAt,
 				restartCount,
 				...(stats?.cpu !== undefined ? { cpu: stats.cpu } : {}),
