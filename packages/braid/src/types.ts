@@ -156,20 +156,25 @@ export type ProcessConfig = {
 
 /** `source` tags braid's own worker->manager IPC protocol, distinct from any other message shape. */
 export type WorkerStatusMessage =
-	| { source: "braid-worker"; type: "crash"; code: number | null }
-	| { source: "braid-worker"; type: "restart" }
 	| {
-			/** The process has respawned after a watch-triggered restart - never fires at initial start. */
-			source: "braid-worker";
-			type: "started";
-	  }
-	| {
-			/** Sent on every spawn of the app (initial and each respawn), carrying its pid - which is
-			 *  also its process group id, since the worker spawns it detached. Lets the manager clean
-			 *  up an app whose worker died without getting the chance to (e.g. SIGKILLed). */
+			/** Sent once the app has spawned, carrying its pid - also its process group id, since the
+			 *  worker spawns it detached. Lets the daemon clean up an app whose worker died without
+			 *  getting the chance to (e.g. SIGKILLed). */
 			source: "braid-worker";
 			type: "app";
 			pid: number;
+	  }
+	| {
+			/** Sent once per worker, when its app run is over and its last output has been written -
+			 *  the worker exits straight after. A worker that dies without sending this died abruptly. */
+			source: "braid-worker";
+			type: "exit";
+			code: number | null;
+			signal: NodeJS.Signals | null;
+			/** Set when the app couldn't be spawned at all. */
+			spawnError?: string;
+			/** Set when the worker stopped the app because it was itself sent SIGTERM/SIGINT. */
+			stoppedBySignal?: boolean;
 	  };
 
 export type PidfileWorker = {
@@ -239,8 +244,11 @@ export type BraidConfig = {
 
 /** Lifecycle events plugins can subscribe to via PluginContext.on(). */
 export type PluginLifecycleEvent =
+	/** A new run of a process has started; `pid` is its worker's. */
 	| { type: "processStart"; name: string; pid: number }
 	| {
+			/** A run of a process has ended - every run, planned or not. `code`/`signal` are its app's
+			 *  own; both are null-or-signal for a worker that died without reporting. */
 			type: "processExit";
 			name: string;
 			code: number | null;
@@ -248,7 +256,9 @@ export type PluginLifecycleEvent =
 	  }
 	| { type: "processCrash"; name: string; code: number | null }
 	| {
-			/** A watched process restarted internally (its app child, not the worker itself), not exited. */
+			/** A process has begun restarting, whatever triggered it (a manual restart, a `dependsOn`
+			 *  cascade, a file change, or autoRestart after its backoff). Its old app's `processExit`
+			 *  and new app's `processStart` follow. */
 			type: "processRestart";
 			name: string;
 	  }

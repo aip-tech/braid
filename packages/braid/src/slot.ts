@@ -104,6 +104,8 @@ type Run = {
 	/** Set while this run waits on `readyPattern` after a restart. */
 	awaitingReady: boolean;
 	readyTimer?: NodeJS.Timeout;
+	/** This run's onRestart hook while it runs, so a stop or shutdown can wait for it to exit. */
+	hook?: Promise<boolean>;
 };
 
 type Cycle = {
@@ -261,11 +263,12 @@ export function createSlot(config: ProcessConfig, deps: SlotDeps): Slot {
 		if (run !== thisRun || state !== "starting" || thisRun.abort.signal.aborted)
 			return;
 		if (thisRun.restart && config.onRestart) {
-			const ok = await deps.runHook(
+			thisRun.hook = deps.runHook(
 				"onRestart",
 				config.onRestart,
 				thisRun.abort.signal,
 			);
+			const ok = await thisRun.hook;
 			if (thisRun.abort.signal.aborted) return;
 			if (!ok) {
 				deps.log(
@@ -323,7 +326,10 @@ export function createSlot(config: ProcessConfig, deps: SlotDeps): Slot {
 				onRunEnded({ code: event.code, signal: event.signal }, false);
 				return;
 			case "forkError":
-				deps.log(`failed to start: ${event.message}`, "daemon");
+				deps.log(
+					`"${config.name}" failed to start: ${event.message}`,
+					"daemon",
+				);
 				onRunEnded(
 					{ code: null, signal: null, spawnError: event.message },
 					false,
@@ -515,7 +521,9 @@ export function createSlot(config: ProcessConfig, deps: SlotDeps): Slot {
 	/** Stops whatever is in flight - a restart's hooks, a run, a backoff - and the worker. */
 	async function haltEverything(): Promise<void> {
 		clearBackoff();
+		const hook = run?.hook;
 		cancelRun();
+		await hook;
 		const activeCycle = cycle;
 		if (activeCycle) {
 			activeCycle.abort.abort();

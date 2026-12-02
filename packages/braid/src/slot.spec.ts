@@ -501,7 +501,7 @@ describe("a running slot", () => {
 		await flush();
 		expect(forked.state()).toBe("crashed");
 		expect(forked.logs).toContainEqual({
-			message: "failed to start: EAGAIN",
+			message: '"api" failed to start: EAGAIN',
 			target: "daemon",
 		});
 	});
@@ -1114,6 +1114,7 @@ describe("edge cases", () => {
 		h.current().holdStop();
 		const stop = h.slot.stop();
 		const shutdown = h.slot.shutdown();
+		await flush();
 		h.current().releaseStop();
 		await stop;
 		await shutdown;
