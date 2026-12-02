@@ -71,7 +71,8 @@ braid status --json</code></pre>
 ● web  pid 40215  running  cpu 0.4%  mem 96.1 MB  restarts 0  up 14m 3s
 ○ report  not started</code></pre>
 					<p>
-						Shows each process as running, stopped, or not started.
+						Shows each process as running, stopped, or not started. Uptime counts
+						from its last start or restart.
 						<code>--json</code> prints the same data as a JSON array, for scripts and
 						CI.
 					</p>
@@ -107,6 +108,11 @@ braid stop api    # one process; the rest keep running</code></pre>
 						Without a name, waits until every process has actually exited, so a
 						<code>braid start</code> straight after never overlaps the old stack. A
 						process still running after its <code>stopTimeoutMs</code> is killed.
+					</p>
+					<p>
+						With a name, the process stays stopped until you start it: file changes and
+						<code>dependsOn</code> restarts leave it alone. Stopping a process in the
+						middle of a restart cancels the restart.
 					</p>
 					<div class="callout callout-note">
 						<p>

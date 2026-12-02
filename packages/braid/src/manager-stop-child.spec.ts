@@ -3,12 +3,12 @@ import { EventEmitter } from "node:events";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 // stopChild's SIGKILL-escalation branch can't be reached through a real forked worker (see its
-// own doc comment in manager.ts) - mocking tree-kill and using a fake child that never emits
+// own doc comment in stop-child.ts) - mocking tree-kill and using a fake child that never emits
 // "exit" lets it be driven directly and deterministically instead.
 vi.mock("tree-kill", () => ({ default: vi.fn() }));
 
 import treeKill from "tree-kill";
-import { stopChild } from "./manager.js";
+import { stopChild } from "./stop-child.js";
 
 type FakeChild = EventEmitter & {
 	pid: number | undefined;

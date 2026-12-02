@@ -70,6 +70,11 @@ export default defineConfig({
 						watch, which stops generated files from triggering their own restart.
 						Run <code>braid start --no-watch</code> to switch watching off for one run.
 					</p>
+					<p>
+						Files saved together cause one restart. A change that arrives while the
+						process is already restarting is folded into that restart, or runs straight
+						after it, so the process always ends up on your latest code.
+					</p>
 
 					<h2 id="dependencies">Processes that depend on each other</h2>
 					<p>
@@ -148,7 +153,8 @@ export default defineConfig({
 						Restarts back off exponentially (doubling, up to 10 seconds). After
 						<code>maxRestarts</code> crashes in a row, braid gives up and stops the
 						stack. A command that can't be started at all, such as a typo, stops the
-						stack straight away rather than retrying.
+						stack straight away rather than retrying. A file change while braid is
+						waiting to retry restarts the process at once and starts the count again.
 					</p>
 
 					<h2 id="stopping">Stopping cleanly</h2>

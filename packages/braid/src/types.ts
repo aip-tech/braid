@@ -156,20 +156,25 @@ export type ProcessConfig = {
 
 /** `source` tags braid's own worker->manager IPC protocol, distinct from any other message shape. */
 export type WorkerStatusMessage =
-	| { source: "braid-worker"; type: "crash"; code: number | null }
-	| { source: "braid-worker"; type: "restart" }
 	| {
-			/** The process has respawned after a watch-triggered restart - never fires at initial start. */
-			source: "braid-worker";
-			type: "started";
-	  }
-	| {
-			/** Sent on every spawn of the app (initial and each respawn), carrying its pid - which is
-			 *  also its process group id, since the worker spawns it detached. Lets the manager clean
-			 *  up an app whose worker died without getting the chance to (e.g. SIGKILLed). */
+			/** Sent once the app has spawned, carrying its pid - also its process group id, since the
+			 *  worker spawns it detached. Lets the daemon clean up an app whose worker died without
+			 *  getting the chance to (e.g. SIGKILLed). */
 			source: "braid-worker";
 			type: "app";
 			pid: number;
+	  }
+	| {
+			/** Sent once per worker, when its app run is over and its last output has been written -
+			 *  the worker exits straight after. A worker that dies without sending this died abruptly. */
+			source: "braid-worker";
+			type: "exit";
+			code: number | null;
+			signal: NodeJS.Signals | null;
+			/** Set when the app couldn't be spawned at all. */
+			spawnError?: string;
+			/** Set when the worker stopped the app because it was itself sent SIGTERM/SIGINT. */
+			stoppedBySignal?: boolean;
 	  };
 
 export type PidfileWorker = {
@@ -239,8 +244,11 @@ export type BraidConfig = {
 
 /** Lifecycle events plugins can subscribe to via PluginContext.on(). */
 export type PluginLifecycleEvent =
+	/** A new run of a process has started; `pid` is its worker's. */
 	| { type: "processStart"; name: string; pid: number }
 	| {
+			/** A run of a process has ended - every run, planned or not. `code`/`signal` are its app's
+			 *  own; both are null-or-signal for a worker that died without reporting. */
 			type: "processExit";
 			name: string;
 			code: number | null;
@@ -248,7 +256,9 @@ export type PluginLifecycleEvent =
 	  }
 	| { type: "processCrash"; name: string; code: number | null }
 	| {
-			/** A watched process restarted internally (its app child, not the worker itself), not exited. */
+			/** A process has begun restarting, whatever triggered it (a manual restart, a `dependsOn`
+			 *  cascade, a file change, or autoRestart after its backoff). Its old app's `processExit`
+			 *  and new app's `processStart` follow. */
 			type: "processRestart";
 			name: string;
 	  }
@@ -277,9 +287,9 @@ export type PluginLifecycleEvent =
 			token: string;
 	  };
 
-/** Result of `PluginContext.stopProcess`/`restartProcess`: "unknown" means the name isn't
- * configured, or (for `stopProcess`) isn't currently running; "busy" means a restart is already
- * in progress for that name. */
+/** Result of `PluginContext.stopProcess`/`restartProcess`/`startProcess`: "unknown" means the name
+ * isn't configured, or (for `stopProcess`) isn't currently running; "busy" means the process is
+ * already being stopped, or the stack is shutting down. */
 export type ProcessActionResult = "ok" | "unknown" | "busy";
 
 /** Everything the daemon needs from the CLI's loaded config to run the stack. */
@@ -369,15 +379,18 @@ export type PluginContext = {
 	 * Stops one named process. Available to any plugin, not just core - a plugin can stop/restart
 	 * any configured process, not only ones it registered itself, the same trust level as any other
 	 * capability in `node_modules` gets, but worth knowing before wiring it up to something you
-	 * didn't write. Resolves "unknown" if `name` isn't configured or isn't currently running, "busy"
-	 * if a restart is already in progress for it, "ok" once fully stopped.
+	 * didn't write. A stop wins over a restart in progress, cancelling it and any hook it's running.
+	 * Resolves "unknown" if `name` isn't configured or isn't currently running, "busy" if the stack
+	 * is shutting down, "ok" once fully stopped.
 	 */
 	stopProcess(name: string): Promise<ProcessActionResult>;
 	/**
 	 * Stops and respawns one named process, then runs its `onRestart` hook (if any) and cascades to
 	 * `dependsOn` dependents exactly as a watch-triggered restart would. Can take a while to resolve
-	 * if `onRestart` keeps retrying (bounded by its own `retries`/`retryDelayMs`). Resolves "unknown"
-	 * if `name` isn't configured, "busy" if already restarting, "ok" once fully restarted.
+	 * if `onRestart` keeps retrying (bounded by its own `retries`/`retryDelayMs`). A restart requested
+	 * while one is already in progress is folded into it. Resolves "unknown" if `name` isn't
+	 * configured, "busy" if it's being stopped or the stack is shutting down, "ok" once the process
+	 * has come to rest (running, or stopped by a failing hook or a stop).
 	 */
 	restartProcess(name: string): Promise<ProcessActionResult>;
 	/**

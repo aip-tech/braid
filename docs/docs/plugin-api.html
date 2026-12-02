@@ -49,7 +49,9 @@
 					<p>
 						The three process methods resolve to <code>"ok"</code>,
 						<code>"unknown"</code> (no such process, or for <code>stopProcess</code>, not
-						running) or <code>"busy"</code> (a restart is already in progress).
+						running) or <code>"busy"</code> (the process is being stopped, or the stack
+						is shutting down). A stop cancels a restart in progress, and a restart
+						requested during another one is folded into it.
 					</p>
 
 					<h3 id="process-status">Process status</h3>
@@ -60,9 +62,9 @@
 							<tbody>
 								<tr><td><code>name</code></td><td><code>string</code></td><td>The process's name.</td></tr>
 								<tr><td><code>alive</code></td><td><code>boolean</code></td><td>Whether it's running.</td></tr>
-								<tr><td><code>pid</code></td><td><code>number?</code></td><td>braid's wrapper process for it. Absent before its first start.</td></tr>
+								<tr><td><code>pid</code></td><td><code>number?</code></td><td>braid's wrapper process for its current or last run. Absent before its first start.</td></tr>
 								<tr><td><code>appPid</code></td><td><code>number?</code></td><td>The app itself, while it's running.</td></tr>
-								<tr><td><code>startedAt</code></td><td><code>string?</code></td><td>ISO time it was started.</td></tr>
+								<tr><td><code>startedAt</code></td><td><code>string?</code></td><td>ISO time its current or last run started. Every restart resets it.</td></tr>
 								<tr><td><code>cpu</code></td><td><code>number?</code></td><td>Percent of one core, across the app's process tree.</td></tr>
 								<tr><td><code>memory</code></td><td><code>number?</code></td><td>Bytes, across the app's process tree.</td></tr>
 								<tr><td><code>restartCount</code></td><td><code>number</code></td><td>Restarts since the stack started.</td></tr>
@@ -77,10 +79,10 @@
 							<thead><tr><th>Event</th><th>Payload</th><th>Fires when</th></tr></thead>
 							<tbody>
 								<tr><td><code>controlServerReady</code></td><td><code>{ port, token }</code></td><td>Once, when the server is listening and every plugin has registered. The first point the port and token are known.</td></tr>
-								<tr><td><code>processStart</code></td><td><code>{ name, pid }</code></td><td>A process's wrapper starts: at startup, and on a manual or <code>dependsOn</code> restart.</td></tr>
-								<tr><td><code>processRestart</code></td><td><code>{ name }</code></td><td>A watch-triggered or <code>autoRestart</code> restart begins.</td></tr>
+								<tr><td><code>processStart</code></td><td><code>{ name, pid }</code></td><td>A new run of a process starts: at startup, and on every restart.</td></tr>
+								<tr><td><code>processRestart</code></td><td><code>{ name }</code></td><td>Any restart begins: manual, <code>dependsOn</code>, a file change, or <code>autoRestart</code> after its delay.</td></tr>
 								<tr><td><code>processOutput</code></td><td><code>{ name, stream, chunk }</code></td><td>Output bytes, with braid's <code>[name]</code> prefix. Chunks aren't split on line boundaries.</td></tr>
-								<tr><td><code>processExit</code></td><td><code>{ name, code, signal }</code></td><td>A process's wrapper exits.</td></tr>
+								<tr><td><code>processExit</code></td><td><code>{ name, code, signal }</code></td><td>A run of a process ends, planned or not. <code>code</code> and <code>signal</code> are the app's own.</td></tr>
 								<tr><td><code>processCrash</code></td><td><code>{ name, code }</code></td><td>A process crashed; the stack is about to stop.</td></tr>
 								<tr><td><code>daemonShutdown</code></td><td>none</td><td>Shutdown has begun; processes are about to stop.</td></tr>
 								<tr><td><code>daemonStopped</code></td><td>none</td><td>Every process has stopped and its output is delivered. The last event before the server closes.</td></tr>

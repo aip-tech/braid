@@ -1476,7 +1476,9 @@ describe("runManager manual process control", () => {
 		await managerPromise;
 	}, 20000);
 
-	it("returns 409 busy for a second restart of the same name while the first is still running its onRestart hook", async () => {
+	// Q15 (option b): a restart trigger while a process is still starting up - here, mid its
+	// onRestart hook - restarts it again at once instead of answering busy.
+	it("restarts again at once for a second restart of the same name while the first is still running its onRestart hook", async () => {
 		const configs = [
 			{
 				...keepAliveConfig("api"),
@@ -1495,11 +1497,13 @@ describe("runManager manual process control", () => {
 		const pidfile = JSON.parse(readFileSync(pidfilePath, "utf8"));
 
 		const first = postAction(pidfile, "restart", "api");
-		// Long enough after restartProcessByName's synchronous restarting.add(), well before the
-		// 500ms hook finishes - the second call should land squarely in the busy window.
+		// Well before the 500ms hook finishes - the second call lands while it's still running.
 		await new Promise((resolve) => setTimeout(resolve, 100));
-		expect((await postAction(pidfile, "restart", "api")).status).toBe(409);
+		expect((await postAction(pidfile, "restart", "api")).status).toBe(200);
 		expect((await first).status).toBe(200);
+		expect(isPidAlive(pidfileWorker(pidfilePath, "api")?.pid as number)).toBe(
+			true,
+		);
 
 		await stopFromPidfile(pidfilePath);
 		await managerPromise;
@@ -1537,7 +1541,9 @@ describe("runManager manual process control", () => {
 		await managerPromise;
 	}, 10000);
 
-	it("returns 409 busy when stopping a process while its own onRestart hook is still in progress", async () => {
+	// Q13: a stop wins over a restart in flight - it cancels the onRestart hook and stops the
+	// process, rather than answering busy.
+	it("stops a process whose onRestart hook is still in progress, cancelling the hook", async () => {
 		const configs = [
 			{
 				...keepAliveConfig("api"),
@@ -1557,8 +1563,11 @@ describe("runManager manual process control", () => {
 
 		const restart = postAction(pidfile, "restart", "api");
 		await new Promise((resolve) => setTimeout(resolve, 100));
-		expect((await postAction(pidfile, "stop", "api")).status).toBe(409);
+		expect((await postAction(pidfile, "stop", "api")).status).toBe(200);
 		expect((await restart).status).toBe(200);
+		expect(isPidAlive(pidfileWorker(pidfilePath, "api")?.pid as number)).toBe(
+			false,
+		);
 
 		await stopFromPidfile(pidfilePath);
 		await managerPromise;
@@ -2169,9 +2178,8 @@ describe("runManager onRestart", () => {
 		await waitFor(() =>
 			readFileSync(apiLog, "utf8").includes("[api] generate-hook ran"),
 		);
-		// A watch-triggered restart only kills/respawns the worker's inner app process - the outer
-		// forked worker (and its pidfile entry) never changes for this kind of restart.
-		expect(pidfileWorker(pidfilePath, "api")?.pid).toBe(apiBefore?.pid);
+		// Q21: every restart, a watch-triggered one included, forks a fresh worker for the new run.
+		expect(pidfileWorker(pidfilePath, "api")?.pid).not.toBe(apiBefore?.pid);
 
 		await stopFromPidfile(pidfilePath);
 		await managerPromise;
@@ -4132,4 +4140,159 @@ describe("output printed while shutting down", () => {
 			rmSync(tmpDir, { recursive: true, force: true });
 		}
 	}, 15000);
+});
+
+describe("stack policy over process slots", () => {
+	let tmpDir: string;
+	let pidfilePath: string;
+
+	beforeEach(() => {
+		tmpDir = mkdtempSync(join(tmpdir(), "braid-slot-policy-"));
+		pidfilePath = join(tmpDir, ".braid", "run.json");
+	});
+
+	afterEach(async () => {
+		await forceStopFromPidfile(pidfilePath);
+		rmSync(tmpDir, { recursive: true, force: true });
+	});
+
+	/** A keep-alive process that appends a line to `log` on every start, so its starts can be counted. */
+	function countedConfig(name: string, log: string): ProcessConfig {
+		return {
+			name,
+			command: "node",
+			args: [
+				"-e",
+				`require("fs").appendFileSync(${JSON.stringify(log)}, "start\\n"); setInterval(() => {}, 1000)`,
+			],
+		};
+	}
+
+	function starts(log: string): number {
+		return existsSync(log)
+			? readFileSync(log, "utf8").split("\n").filter(Boolean).length
+			: 0;
+	}
+
+	async function act(action: "stop" | "start" | "restart", name: string) {
+		const pidfile = JSON.parse(readFileSync(pidfilePath, "utf8")) as Pidfile;
+		return fetch(
+			`http://127.0.0.1:${pidfile.controlPort}/api/processes/${action}?name=${name}`,
+			{
+				method: "POST",
+				headers: { Authorization: `Bearer ${pidfile.controlToken}` },
+			},
+		);
+	}
+
+	it("hands onReady every immediately-started worker's pid", async () => {
+		let seen: Array<{ name: string; pid?: number }> = [];
+		const managerPromise = runManager(
+			[keepAliveConfig("a"), keepAliveConfig("b")],
+			pidfilePath,
+			{ onReady: (workers) => (seen = workers) },
+		);
+		await waitFor(() => existsSync(pidfilePath));
+		expect(seen.map((worker) => worker.name)).toEqual(["a", "b"]);
+		for (const worker of seen) expect(typeof worker.pid).toBe("number");
+		await stopFromPidfile(pidfilePath);
+		expect(await managerPromise).toBe(0);
+	}, 15000);
+
+	// Q14 + Q24: a process stopped before its first spawn stays stopped when its own startAfter
+	// chain resolves, and whatever waits on it keeps waiting until it's started and ready.
+	it("keeps a startAfter chain waiting on a target the user stopped before its first spawn", async () => {
+		const apiStarts = join(tmpDir, "api.starts");
+		const webStarts = join(tmpDir, "web.starts");
+		const configs: ProcessConfig[] = [
+			{
+				name: "db",
+				command: "node",
+				args: [join(FIXTURES, "slow-start.js"), "1000"],
+				readyPattern: "ready-marker",
+			},
+			{ ...countedConfig("api", apiStarts), startAfter: { processes: ["db"] } },
+			{
+				...countedConfig("web", webStarts),
+				startAfter: { processes: ["api"] },
+			},
+		];
+		const managerPromise = runManager(configs, pidfilePath);
+		await waitFor(() => existsSync(pidfilePath));
+
+		expect((await act("stop", "api")).status).toBe(200);
+		const dbLog = join(dirname(pidfilePath), "logs", "db.log");
+		await waitFor(
+			() =>
+				existsSync(dbLog) &&
+				readFileSync(dbLog, "utf8").includes("ready-marker"),
+			{ timeoutMs: 8000 },
+		);
+		await new Promise((resolve) => setTimeout(resolve, 800));
+		expect(starts(apiStarts)).toBe(0);
+		expect(starts(webStarts)).toBe(0);
+
+		expect((await act("start", "api")).status).toBe(200);
+		await waitFor(() => starts(webStarts) === 1, { timeoutMs: 8000 });
+		expect(starts(apiStarts)).toBe(1);
+
+		await stopFromPidfile(pidfilePath);
+		expect(await managerPromise).toBe(0);
+	}, 20000);
+
+	// F4: a watched process whose app exited cleanly is waiting for its next change, so the daemon
+	// stays up for it.
+	it("stays up while a watched process sits exited, waiting for a change", async () => {
+		mkdirSync(join(tmpDir, "src"), { recursive: true });
+		let settled = false;
+		const managerPromise = runManager(
+			[
+				{
+					name: "once",
+					command: "node",
+					args: ["-e", "process.exit(0)"],
+					watch: [join(tmpDir, "src")],
+				},
+			],
+			pidfilePath,
+		).then((code) => {
+			settled = true;
+			return code;
+		});
+		await waitFor(() => existsSync(pidfilePath));
+		await waitFor(() => {
+			const once = pidfileWorker(pidfilePath, "once");
+			return once !== undefined && !isPidAlive(once.pid);
+		});
+		await new Promise((resolve) => setTimeout(resolve, 1000));
+		expect(settled).toBe(false);
+
+		await stopFromPidfile(pidfilePath);
+		expect(await managerPromise).toBe(0);
+	}, 15000);
+
+	// Q15: a shared dependent in a diamond is restarted for both of its dependencies' restarts -
+	// once each at most, never left with a duplicate or untracked copy.
+	it("restarts the shared dependent of a diamond, ending with exactly one copy running", async () => {
+		const dStarts = join(tmpDir, "d.starts");
+		const configs: ProcessConfig[] = [
+			keepAliveConfig("a"),
+			{ ...keepAliveConfig("b"), dependsOn: { processes: ["a"] } },
+			{ ...keepAliveConfig("c"), dependsOn: { processes: ["a"] } },
+			{ ...countedConfig("d", dStarts), dependsOn: { processes: ["b", "c"] } },
+		];
+		const managerPromise = runManager(configs, pidfilePath);
+		await waitFor(() => existsSync(pidfilePath));
+		await waitFor(() => starts(dStarts) === 1);
+
+		expect((await act("restart", "a")).status).toBe(200);
+		await waitFor(() => starts(dStarts) >= 2, { timeoutMs: 10000 });
+		await new Promise((resolve) => setTimeout(resolve, 1500));
+		expect(starts(dStarts)).toBeLessThanOrEqual(3);
+		const d = pidfileWorker(pidfilePath, "d");
+		expect(isPidAlive(d?.pid as number)).toBe(true);
+
+		await stopFromPidfile(pidfilePath);
+		expect(await managerPromise).toBe(0);
+	}, 25000);
 });
