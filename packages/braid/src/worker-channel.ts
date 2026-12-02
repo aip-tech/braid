@@ -3,8 +3,8 @@ import { join } from "node:path";
 import { childEnv } from "./child-env.js";
 import { lineSplitter } from "./line-splitter.js";
 import { siblingModulePath, sourceExecArgv } from "./module-path.js";
+import type { ResolvedProcess } from "./resolve-config.js";
 import { killPid, stopChild } from "./stop-child.js";
-import type { ProcessConfig } from "./types.js";
 import {
 	parseStatus,
 	workerEnv,
@@ -73,7 +73,7 @@ export type ChannelLine = {
 };
 
 export type WorkerSpawnerOptions = {
-	config: ProcessConfig;
+	config: ResolvedProcess;
 	/** The directory the process's own `cwd` is resolved against. */
 	baseCwd: string;
 	/** Every line of the run, for the logs - in order within each stream, and all of them before

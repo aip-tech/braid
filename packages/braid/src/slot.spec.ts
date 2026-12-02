@@ -3,6 +3,7 @@ import {
 	DEFAULT_READY_TIMEOUT_MS,
 	DEFAULT_RESTART_DELAY_MS,
 } from "./defaults.js";
+import { resolveConfig } from "./resolve-config.js";
 import {
 	createSlot,
 	type HookKind,
@@ -130,7 +131,16 @@ function harness(
 		},
 		...extra,
 	};
-	const slot = createSlot({ name: "api", command: "node", ...config }, deps);
+	const api = { name: "api", command: "node", ...config };
+	// The processes api names, so its config resolves; the slot itself only ever sees api.
+	const others = [
+		...(api.dependsOn?.processes ?? []),
+		...(api.startAfter?.processes ?? []),
+	].map((name) => ({ name, command: "node" }));
+	const slot = createSlot(
+		resolveConfig([api, ...others], "test").processes[0],
+		deps,
+	);
 	return {
 		slot,
 		workers,

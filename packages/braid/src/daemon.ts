@@ -1,6 +1,7 @@
 import { installFatalHandlers } from "./fatal-handlers.js";
 import { runManager, shutdownBudgetMs } from "./manager.js";
 import { braidTag } from "./prefix.js";
+import { resolveConfig } from "./resolve-config.js";
 import type {
 	DaemonHandshakeMessage,
 	DaemonInput,
@@ -73,7 +74,13 @@ export function send(message: DaemonHandshakeMessage): void {
 export async function main(channel: InputChannel = process): Promise<void> {
 	const input = await receiveInput(channel);
 	const controller = new AbortController();
-	installFatalHandlers(controller, shutdownBudgetMs(input.processes) + 5000);
+	installFatalHandlers(
+		controller,
+		shutdownBudgetMs(
+			resolveConfig(input.processes, input.configPath ?? "the braid config")
+				.processes,
+		) + 5000,
+	);
 	const exitCode = await runManager(input.processes, input.pidfilePath, {
 		plugins: input.plugins,
 		configPath: input.configPath,

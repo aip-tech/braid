@@ -1,8 +1,7 @@
 import { spawn } from "node:child_process";
 import treeKill from "tree-kill";
 import { childEnv } from "./child-env.js";
-import { DEFAULT_STOP_TIMEOUT_MS } from "./defaults.js";
-import type { ProcessConfig } from "./types.js";
+import type { ResolvedProcess } from "./resolve-config.js";
 import {
 	APP_CLOSE_WAIT_MS,
 	readWorkerSettings,
@@ -36,7 +35,7 @@ export type WorkerHandle = {
 	fatal(error: unknown): void;
 };
 
-export function runWorker(config: ProcessConfig): WorkerHandle {
+export function runWorker(config: ResolvedProcess): WorkerHandle {
 	// Cleared once the daemon is gone (see the "disconnect" handler below): stdout/stderr are
 	// pipes to it, so every write after that point could only fail.
 	let outputOpen = true;
@@ -92,7 +91,7 @@ export function runWorker(config: ProcessConfig): WorkerHandle {
 		if (appExited || appPid === undefined) return;
 		const pid = appPid;
 		treeKill(pid, "SIGTERM");
-		const timeoutMs = config.stopTimeoutMs ?? DEFAULT_STOP_TIMEOUT_MS;
+		const timeoutMs = config.stopTimeoutMs;
 		if (await exitsWithin(timeoutMs)) return;
 		notice(
 			`"${config.name}" did not exit within ${timeoutMs}ms of SIGTERM; sending SIGKILL`,

@@ -2,6 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { resolveConfig } from "./resolve-config.js";
 import type { ProcessConfig } from "./types.js";
 import { type ProcessWatcher, watchProcess } from "./watcher.js";
 
@@ -33,7 +34,10 @@ describe("watchProcess", () => {
 
 	async function start(config: Partial<ProcessConfig>): Promise<void> {
 		watcher = watchProcess(
-			{ name: "api", command: "node", watch: ["src"], ...config },
+			resolveConfig(
+				[{ name: "api", command: "node", watch: ["src"], ...config }],
+				"test",
+			).processes[0],
 			dir,
 			() => {
 				changes++;

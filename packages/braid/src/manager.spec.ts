@@ -16,6 +16,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { stopFromPidfile } from "./daemon-client.js";
 import { runManager, shutdownBudgetMs } from "./manager.js";
 import { sourceExecArgv } from "./module-path.js";
+import { resolveConfig } from "./resolve-config.js";
 import { findRunningPidfile, runDir, statusFromPidfile } from "./run-dir.js";
 import type { Pidfile, ProcessConfig } from "./types.js";
 
@@ -2390,8 +2391,9 @@ describe("unexpected deaths: braid's own wrapper processes", () => {
 		const stderr = vi.spyOn(process.stderr, "write");
 		const exit = runManager(
 			[
-				// Not an array - spawn() throws inside the worker itself, before it can report anything.
-				{ name: "broken", command: "node", args: "dev" as unknown as string[] },
+				// A NUL byte in an argument - spawn() throws inside the worker itself, before it can
+				// report anything.
+				{ name: "broken", command: "node", args: ["a\u0000b"] },
 				{
 					name: "ok",
 					command: "node",
@@ -2542,15 +2544,17 @@ describe("unexpected deaths: braid's own wrapper processes", () => {
 describe("shutdownBudgetMs", () => {
 	it("covers the daemonShutdown window, the slowest single stop, and a margin", () => {
 		// 2000 (event window) + max(5000 hook default, 9000+3500 worker budget) + 2000
+		const budgetFor = (processes: ProcessConfig[]) =>
+			shutdownBudgetMs(resolveConfig(processes, "test").processes);
 		expect(
-			shutdownBudgetMs([
+			budgetFor([
 				{ name: "a", command: "node" },
 				{ name: "b", command: "node", stopTimeoutMs: 9000 },
 			]),
 		).toBe(2000 + 12_500 + 2000);
 		// A worker's budget is its stopTimeoutMs (5000 by default) plus 3500 for its SIGKILL wait,
 		// pipe wait and report, so any worker outlasts the 5000 a hook child gets.
-		expect(shutdownBudgetMs([{ name: "a", command: "node" }])).toBe(
+		expect(budgetFor([{ name: "a", command: "node" }])).toBe(
 			2000 + 8500 + 2000,
 		);
 		expect(shutdownBudgetMs([])).toBe(2000 + 5000 + 2000);

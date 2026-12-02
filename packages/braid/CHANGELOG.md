@@ -28,6 +28,11 @@ them, and several races between them are gone.
   source (`"app"`, `"hook"` or `"braid"`) and arrival time kept
   separate. `processOutput` still fires, now always one whole line per
   event, and will be removed in 0.12.
+- **A config with a field of the wrong type is now rejected at start**,
+  with a message naming the file, the process and the field: a number
+  given as a string (`stopTimeoutMs: "5000"`), `watch: "src"` instead of
+  an array, a negative timeout. Before, these were accepted and failed
+  later in confusing ways. Fields braid doesn't know are still allowed.
 - **`WorkerStatusMessage` is no longer exported.** It described the
   internal messages between the daemon and its wrapper processes, which
   are not part of the plugin API.
@@ -81,6 +86,9 @@ them, and several races between them are gone.
   changes.
 - The logger rotates a process's log on every restart, not only on
   watch-triggered ones.
+- braid checks and fills in a config in one place when it loads it, so
+  every default is applied the same way everywhere. `defineConfig` now
+  returns your config unchanged.
 - `braid start`, `stop` and `restart` for one process give up after 60
   seconds if the daemon doesn't answer, saying so, instead of waiting
   forever on a daemon that has hung.

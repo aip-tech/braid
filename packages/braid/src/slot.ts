@@ -1,17 +1,7 @@
-import {
-	DEFAULT_MAX_RESTART_DELAY_MS,
-	DEFAULT_MAX_RESTARTS,
-	DEFAULT_MIN_UPTIME_MS,
-	DEFAULT_READY_TIMEOUT_MS,
-	DEFAULT_RESTART_DELAY_MS,
-} from "./defaults.js";
+import { DEFAULT_MAX_RESTART_DELAY_MS } from "./defaults.js";
 import { stripAnsi } from "./prefix.js";
-import type {
-	PluginLifecycleEvent,
-	ProcessActionResult,
-	ProcessConfig,
-	RestartHook,
-} from "./types.js";
+import type { ResolvedHook, ResolvedProcess } from "./resolve-config.js";
+import type { PluginLifecycleEvent, ProcessActionResult } from "./types.js";
 import type {
 	AppExit,
 	SpawnWorker,
@@ -52,7 +42,7 @@ export type SlotDeps = {
 	 *  only once the hook has exited. */
 	runHook(
 		kind: HookKind,
-		hook: RestartHook,
+		hook: ResolvedHook,
 		signal: AbortSignal,
 	): Promise<boolean>;
 	/** Starts watching the process's files; only called for a config that sets `watch`. */
@@ -127,11 +117,11 @@ const STOP_LINES: Record<Exclude<Trigger, "auto">, string> = {
 	watch: "stopping (restarting)",
 };
 
-export function createSlot(config: ProcessConfig, deps: SlotDeps): Slot {
+export function createSlot(config: ResolvedProcess, deps: SlotDeps): Slot {
 	const readyPattern = config.readyPattern
 		? new RegExp(config.readyPattern)
 		: undefined;
-	const readyTimeoutMs = config.readyTimeoutMs ?? DEFAULT_READY_TIMEOUT_MS;
+	const { readyTimeoutMs } = config;
 
 	let state: SlotState = "notStarted";
 	let conn: WorkerConnection | null = null;
@@ -384,13 +374,13 @@ export function createSlot(config: ProcessConfig, deps: SlotDeps): Slot {
 			);
 		}
 		const code = reported ? exit.code : null;
-		const minUptimeMs = config.minUptimeMs ?? DEFAULT_MIN_UPTIME_MS;
+		const { minUptimeMs } = config;
 		if (Date.now() - lastSpawnAt >= minUptimeMs) consecutiveCrashes = 0;
 		consecutiveCrashes++;
-		const maxRestarts = config.maxRestarts ?? DEFAULT_MAX_RESTARTS;
-		const retryable = !exit.spawnError && config.autoRestart === true;
+		const { maxRestarts } = config;
+		const retryable = !exit.spawnError && config.autoRestart;
 		if (retryable && consecutiveCrashes <= maxRestarts) {
-			const restartDelayMs = config.restartDelayMs ?? DEFAULT_RESTART_DELAY_MS;
+			const { restartDelayMs } = config;
 			const delayMs = Math.min(
 				restartDelayMs * 2 ** (consecutiveCrashes - 1),
 				DEFAULT_MAX_RESTART_DELAY_MS,

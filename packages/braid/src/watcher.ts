@@ -1,7 +1,7 @@
 import { resolve } from "node:path";
 import { watch as watchFiles } from "chokidar";
-import { DEFAULT_EXT, RESTART_DEBOUNCE_MS } from "./defaults.js";
-import type { ProcessConfig } from "./types.js";
+import { RESTART_DEBOUNCE_MS } from "./defaults.js";
+import type { ResolvedProcess } from "./resolve-config.js";
 
 // Mirrors nodemon's own default ignore list (its `ignore-by-default` dependency) - deliberately
 // not extended with dotfile exclusion, which nodemon does *not* do by default either, so a
@@ -28,7 +28,7 @@ export type ProcessWatcher = {
  * (EACCES, EMFILE) - without a listener, an EventEmitter throws them, taking the daemon down.
  */
 export function watchProcess(
-	config: ProcessConfig,
+	config: ResolvedProcess,
 	processCwd: string,
 	onChange: () => void,
 	onError: (error: Error) => void,
@@ -38,7 +38,7 @@ export function watchProcess(
 	const paths = (config.watch as string[]).map((path) =>
 		resolve(processCwd, path),
 	);
-	const allowedExts = (config.ext ?? DEFAULT_EXT)
+	const allowedExts = config.ext
 		.split(",")
 		.map((ext) => ext.trim().toLowerCase());
 	// Each entry excludes itself (matters if it's a file, or for the directory node chokidar tests

@@ -9,7 +9,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { BraidConfig, DaemonHandshakeMessage } from "./types.js";
+import type { DaemonHandshakeMessage } from "./types.js";
 
 // `startDaemon`'s ready/error/exit/fork-error/timeout race is a set of rare-failure-mode and
 // timing paths a real forked daemon.ts can't be driven into deterministically from a test (see
@@ -21,6 +21,7 @@ vi.mock("node:child_process", () => ({ fork: vi.fn() }));
 
 import { fork } from "node:child_process";
 import { startDaemon } from "./cli.js";
+import { resolveConfig } from "./resolve-config.js";
 
 type FakeChild = EventEmitter & {
 	pid: number;
@@ -44,7 +45,10 @@ function makeFakeChild(pid: number): FakeChild {
 	});
 }
 
-const CONFIG: BraidConfig = { processes: [{ name: "web", command: "node" }] };
+const CONFIG = resolveConfig(
+	{ processes: [{ name: "web", command: "node" }] },
+	"braid.config.ts",
+);
 
 describe("startDaemon", () => {
 	let tmpDir: string;
@@ -151,7 +155,7 @@ describe("startDaemon", () => {
 				processes: CONFIG.processes,
 				plugins: undefined,
 				configPath,
-				logs: undefined,
+				logs: CONFIG.logs,
 				statsPollIntervalMs: 500,
 				pidfilePath,
 			},

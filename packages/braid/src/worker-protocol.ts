@@ -1,5 +1,4 @@
-import { DEFAULT_STOP_TIMEOUT_MS } from "./defaults.js";
-import type { ProcessConfig } from "./types.js";
+import type { ResolvedProcess } from "./resolve-config.js";
 
 // The wire between the daemon and a worker (see GLOSSARY.md, and ADR 0001): what the daemon hands
 // a worker when it forks one, what the worker sends back over IPC, and how long each side gives a
@@ -11,7 +10,7 @@ import type { ProcessConfig } from "./types.js";
 export const WORKER_CONFIG_ENV = "BRAID_CONFIG";
 
 /** The env vars a worker fork is started with, on top of the daemon's own environment. */
-export function workerEnv(config: ProcessConfig): Record<string, string> {
+export function workerEnv(config: ResolvedProcess): Record<string, string> {
 	return { [WORKER_CONFIG_ENV]: JSON.stringify(config) };
 }
 
@@ -20,12 +19,13 @@ export function workerEnv(config: ProcessConfig): Record<string, string> {
  * from disk because a config file can be arbitrary JS/TS, not just data (see `daemon.ts`'s
  * `loadInput` for the same reasoning).
  */
-export function readWorkerSettings(env: NodeJS.ProcessEnv): ProcessConfig {
+export function readWorkerSettings(env: NodeJS.ProcessEnv): ResolvedProcess {
 	const raw = env[WORKER_CONFIG_ENV];
 	if (!raw) {
 		throw new Error(`braid worker started without ${WORKER_CONFIG_ENV}`);
 	}
-	return JSON.parse(raw) as ProcessConfig;
+	// Already resolved: the daemon passes on the config it resolved.
+	return JSON.parse(raw) as ResolvedProcess;
 }
 
 // --- Worker -> daemon messages ---------------------------------------------------------------------
@@ -107,9 +107,9 @@ const WORKER_REPORT_GRACE_MS = 1000;
  * `APP_CLOSE_WAIT_MS` for the app's pipes - and the daemon must outlast all of that, or it kills the
  * worker just as it reports and the run looks like it died abruptly.
  */
-export function workerStopTimeoutMs(config: ProcessConfig | undefined): number {
+export function workerStopTimeoutMs(config: ResolvedProcess): number {
 	return (
-		(config?.stopTimeoutMs ?? DEFAULT_STOP_TIMEOUT_MS) +
+		config.stopTimeoutMs +
 		SIGKILL_EXIT_WAIT_MS +
 		APP_CLOSE_WAIT_MS +
 		WORKER_REPORT_GRACE_MS
