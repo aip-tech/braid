@@ -294,24 +294,42 @@ describe("TableView", () => {
 	});
 });
 
-describe("TableView url", () => {
-	function renderRow(url?: string) {
-		act(() =>
-			render(
-				<TableView
-					processes={[makeProcess({ url })]}
-					pending={new Set()}
-					rowErrors={new Map()}
-					onAction={() => {}}
-				/>,
-				container,
-			),
-		);
-		return container.querySelector("tbody tr td") as HTMLElement;
-	}
+/** The first row's cell under the column headed `heading`. */
+function cellUnder(heading: string): HTMLElement {
+	const headings = [...container.querySelectorAll("thead th")].map(
+		(th) => th.textContent,
+	);
+	const index = headings.indexOf(heading);
+	if (index < 0) throw new Error(`no "${heading}" column`);
+	return container.querySelectorAll("tbody tr td")[index] as HTMLElement;
+}
 
-	it("links a process's url beside its name, opening in a new tab", () => {
-		const link = renderRow("http://localhost:3000").querySelector(
+function renderRow(overrides: Partial<ProcessStatus>) {
+	act(() =>
+		render(
+			<TableView
+				processes={[makeProcess(overrides)]}
+				pending={new Set()}
+				rowErrors={new Map()}
+				onAction={() => {}}
+			/>,
+			container,
+		),
+	);
+}
+
+describe("TableView url column", () => {
+	it("sits straight after the name", () => {
+		renderRow({});
+		const headings = [...container.querySelectorAll("thead th")].map(
+			(th) => th.textContent,
+		);
+		expect(headings.slice(0, 4)).toEqual(["Name", "URL", "Ports", "PID"]);
+	});
+
+	it("links a process's url, opening in a new tab", () => {
+		renderRow({ url: "http://localhost:3000" });
+		const link = cellUnder("URL").querySelector(
 			"a.process-url",
 		) as HTMLAnchorElement;
 		expect(link.href).toBe("http://localhost:3000/");
@@ -321,21 +339,34 @@ describe("TableView url", () => {
 	});
 
 	it("keeps a url's path and query in the link text", () => {
-		const link = renderRow("https://app.test/admin?tab=1").querySelector(
-			"a.process-url",
-		) as HTMLAnchorElement;
-		expect(link.textContent).toBe("app.test/admin?tab=1");
+		renderRow({ url: "https://app.test/admin?tab=1" });
+		expect(cellUnder("URL").textContent).toBe("app.test/admin?tab=1");
 	});
 
 	it("shows a url that isn't a web address as text, never as a link", () => {
-		const cell = renderRow("javascript:alert(1)");
-		expect(cell.querySelector("a.process-url")).toBeNull();
-		expect(cell.querySelector(".process-url")?.textContent).toBe(
-			"javascript:alert(1)",
-		);
+		renderRow({ url: "javascript:alert(1)" });
+		expect(cellUnder("URL").querySelector("a")).toBeNull();
+		expect(cellUnder("URL").textContent).toBe("javascript:alert(1)");
 	});
 
-	it("shows nothing extra for a process without a url", () => {
-		expect(renderRow().querySelector(".process-url")).toBeNull();
+	it("shows a dash for a process without a url, and leaves the name alone", () => {
+		renderRow({});
+		expect(cellUnder("URL").textContent).toBe("–");
+		expect(cellUnder("Name").textContent).toBe("api");
+	});
+});
+
+describe("TableView ports column", () => {
+	it("lists the ports a process is listening on", () => {
+		renderRow({ ports: [3000, 9229] });
+		expect(cellUnder("Ports").textContent).toBe(":3000 :9229");
+	});
+
+	it("shows a dash when none are known or none are open, never a stray 0", () => {
+		renderRow({});
+		expect(cellUnder("Ports").textContent).toBe("–");
+		renderRow({ ports: [] });
+		expect(cellUnder("Ports").textContent).toBe("–");
+		expect(cellUnder("Name").textContent).toBe("api");
 	});
 });

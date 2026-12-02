@@ -2,6 +2,7 @@ import {
 	displayPid,
 	formatCpu,
 	formatMemory,
+	formatPorts,
 	formatStarted,
 	formatUptime,
 	type HistorySample,
@@ -66,6 +67,9 @@ export function DetailView({
 						<span>
 							<ProcessUrl url={process.url} />
 						</span>
+					)}
+					{process?.ports !== undefined && process.ports.length > 0 && (
+						<span>Ports {formatPorts(process.ports)}</span>
 					)}
 					<span>
 						PID{" "}

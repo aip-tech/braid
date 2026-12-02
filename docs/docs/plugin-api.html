@@ -68,6 +68,7 @@
 								<tr><td><code>cpu</code></td><td><code>number?</code></td><td>Percent of one core, across the app's process tree.</td></tr>
 								<tr><td><code>memory</code></td><td><code>number?</code></td><td>Bytes, across the app's process tree.</td></tr>
 								<tr><td><code>restartCount</code></td><td><code>number</code></td><td>Restarts since the stack started.</td></tr>
+								<tr><td><code>ports</code></td><td><code>number[]?</code></td><td>TCP ports the app's process tree is listening on, sorted. Checked every 5th stats poll and a couple of seconds after each start. Absent until first checked, while stopped, and on Windows.</td></tr>
 								<tr><td><code>url</code></td><td><code>string?</code></td><td>The process's configured <code>url</code>.</td></tr>
 							</tbody>
 						</table>

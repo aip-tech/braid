@@ -12,6 +12,7 @@ import {
 	validateUniqueNames,
 } from "./dependency-graph.js";
 import { createHookRunner } from "./hook-runner.js";
+import { portsOfTrees } from "./listening-ports.js";
 import { loadExternalPlugins } from "./plugin-loader.js";
 import {
 	createPluginContextFactory,
@@ -21,7 +22,11 @@ import {
 } from "./plugin-runtime.js";
 import { braidTag, renderLine } from "./prefix.js";
 import { currentStartId, isAlive } from "./process-identity.js";
-import { createTreeSampler, type TreeStats } from "./process-stats.js";
+import {
+	createTreeSampler,
+	readProcessTable,
+	type TreeStats,
+} from "./process-stats.js";
 import { findRunningPidfile, runDir } from "./run-dir.js";
 import {
 	createSlot,
@@ -49,6 +54,10 @@ const SHUTDOWN_EVENT_TIMEOUT_MS = 2000;
 // Matches the dashboard's own existing poll cadence (frontend/src/app.tsx), per the roadmap's
 // preference to reuse it rather than add a second one.
 const STATS_POLL_INTERVAL_MS = 2000;
+// Listening ports change rarely and cost more to look up than cpu/memory, so they're refreshed
+// every few stats polls - and once shortly after each app starts, when a server usually opens its.
+const PORTS_EVERY_STATS_POLLS = 5;
+const PORTS_AFTER_START_MS = 2000;
 // Slot states in which a process has a worker that's alive (or about to be) - what status and the
 // dashboard call "alive".
 const LIVE_STATES = new Set<SlotState>([
@@ -220,6 +229,12 @@ export async function runManager(
 	// broken setup (missing `ps`, unsupported platform) doesn't stay silent forever.
 	let statsFailureLogged = false;
 	let statsInterval: NodeJS.Timeout | undefined;
+	// Latest listening ports per process name, for its app's whole process tree - see pollPorts().
+	const portsByName = new Map<string, number[]>();
+	let portsPollInFlight = false;
+	let portsFailureLogged = false;
+	let statsPolls = 0;
+	const portsTimers = new Set<NodeJS.Timeout>();
 	// Maps every *configured* process, not just ones that have run - an autoStart:false process
 	// nobody's started yet has never spawned, and shows up here as pid/startedAt undefined, alive
 	// false, so status/the dashboard can list it (and offer to start it) before its first fork.
@@ -238,6 +253,7 @@ export async function runManager(
 			}
 			const alive = LIVE_STATES.has(snapshot.state);
 			const stats = alive ? statsByName.get(config.name) : undefined;
+			const ports = alive ? portsByName.get(config.name) : undefined;
 			const appPid = alive ? liveAppPid(config.name) : undefined;
 			return {
 				name: config.name,
@@ -248,6 +264,7 @@ export async function runManager(
 				restartCount,
 				...(stats?.cpu !== undefined ? { cpu: stats.cpu } : {}),
 				...(stats ? { memory: stats.memory } : {}),
+				...(ports ? { ports } : {}),
 				...(config.url ? { url: config.url } : {}),
 			};
 		});
@@ -361,11 +378,64 @@ export async function runManager(
 			statsPollInFlight = false;
 		}
 	}
+	/**
+	 * Refreshes `portsByName` with the TCP ports each running app's process tree listens on. Like
+	 * pollStats(), a process with no running app loses its entry. A failure (no `lsof`) is logged
+	 * once until a lookup succeeds again; ports are then simply not shown.
+	 */
+	async function pollPorts(): Promise<void> {
+		if (portsPollInFlight) return;
+		const nameByAppPid = new Map<number, string>();
+		for (const config of configs) {
+			const appPid = liveAppPid(config.name);
+			if (appPid === undefined) portsByName.delete(config.name);
+			else nameByAppPid.set(appPid, config.name);
+		}
+		if (nameByAppPid.size === 0) return;
+		portsPollInFlight = true;
+		try {
+			const found = await portsOfTrees(
+				[...nameByAppPid.keys()],
+				await readProcessTable(),
+			);
+			for (const [appPid, name] of nameByAppPid) {
+				// As in pollStats(): a restart since the lookup began has a new pid, and its own ports.
+				if (liveAppPid(name) !== appPid) continue;
+				const ports = found.get(appPid);
+				if (ports) portsByName.set(name, ports);
+				else portsByName.delete(name);
+			}
+			portsFailureLogged = false;
+		} catch (error) {
+			if (!portsFailureLogged) {
+				portsFailureLogged = true;
+				process.stderr.write(
+					`${braidTag()} listening port lookup failed (will keep retrying): ${
+						error instanceof Error ? error.message : String(error)
+					}\n`,
+				);
+			}
+		} finally {
+			portsPollInFlight = false;
+		}
+	}
+
+	/** Looks up ports once, a moment after an app starts - by then a server has usually opened its. */
+	function pollPortsSoon(): void {
+		const timer = setTimeout(() => {
+			portsTimers.delete(timer);
+			void pollPorts();
+		}, PORTS_AFTER_START_MS);
+		timer.unref();
+		portsTimers.add(timer);
+	}
+
 	void pollStats();
-	statsInterval = setInterval(
-		() => void pollStats(),
-		options.statsPollIntervalMs ?? STATS_POLL_INTERVAL_MS,
-	);
+	statsInterval = setInterval(() => {
+		void pollStats();
+		statsPolls += 1;
+		if (statsPolls % PORTS_EVERY_STATS_POLLS === 0) void pollPorts();
+	}, options.statsPollIntervalMs ?? STATS_POLL_INTERVAL_MS);
 
 	function upsertWorkerRecord(name: string, pid: number): void {
 		const startId = currentStartId(pid);
@@ -438,6 +508,8 @@ export async function runManager(
 		// being stopped) is otherwise a near-certainty. Also required for a clean exit in
 		// --foreground/tests, which never call process.exit() and rely on every timer being cleared.
 		clearInterval(statsInterval);
+		for (const timer of portsTimers) clearTimeout(timer);
+		portsTimers.clear();
 		// Deliberately NOT removing the SIGINT/SIGTERM listeners here: a second signal during a
 		// graceful shutdown (an impatient repeat Ctrl-C) must land on this same listener and no-op
 		// via the guard above, not kill the process outright via the default disposition.
@@ -617,12 +689,14 @@ export async function runManager(
 				upsertWorkerRecord(config.name, notice.workerPid);
 				// A new run's pid invalidates any cached stats keyed by this name.
 				statsByName.delete(config.name);
+				portsByName.delete(config.name);
 				if (pidfileWritten) rewritePidfile();
 				return;
 			case "appStarted":
 				// A baseline sample of the new app straight away: CPU % needs two samples, so this is
 				// what makes it appear one poll after a (re)start rather than two.
 				void pollStats();
+				pollPortsSoon();
 				return;
 		}
 	}

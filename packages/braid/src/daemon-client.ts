@@ -27,6 +27,8 @@ export type LiveProcessStatus = {
 	memory?: number;
 	/** Absent when falling back to the plain pidfile (no live daemon to ask) - only known in-memory. */
 	restartCount?: number;
+	/** The TCP ports the app's process tree is listening on - only a live daemon knows them. */
+	ports?: number[];
 	/** This process's own `ProcessConfig.url`, if it set one. Purely informational. */
 	url?: string;
 };

@@ -16,12 +16,15 @@ Requires `@aip-tech/braid` 0.11.0 or later.
   skipped in CI, over SSH, and on Linux with no display. The browser is
   sent through a short-lived page only you can read, so the dashboard's
   token never appears in a command line other users could see.
-- A process's configured `url` shows under its name in the table and in
-  its detail view, as a link that opens in a new tab. Only `http` and
-  `https` addresses become links.
+- URL and Ports columns. A process's configured `url` is a link that
+  opens in a new tab (only `http` and `https` addresses become links),
+  and Ports lists what it's listening on (`:3000 :9229`). Both also show
+  in its detail view.
 
 ### Changed
 
+- The dashboard is up to 1400px wide (was 1100px), and table rows stay
+  on one line; on a narrower screen the table scrolls sideways.
 - The log pane follows on from exactly where its history ends, and
   resumes after the last line it showed when the connection drops,
   using braid's line numbers. It no longer guesses which replayed lines
