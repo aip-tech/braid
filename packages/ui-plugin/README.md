@@ -48,9 +48,10 @@ restarted stack, needs the link again.
 plugins: [["@aip-tech/braid-plugin-ui", { path: "/dashboard/" }]],
 ```
 
-| Option | Type     | Default | Description                                                      |
-| ------ | -------- | ------- | ---------------------------------------------------------------- |
-| `path` | `string` | `"/"`   | URL prefix to serve the dashboard under. End it with a `/`.      |
+| Option | Type      | Default | Description                                                                                                       |
+| ------ | --------- | ------- | ----------------------------------------------------------------------------------------------------------------- |
+| `path` | `string`  | `"/"`   | URL prefix to serve the dashboard under. End it with a `/`.                                                       |
+| `open` | `boolean` | `false` | Open the dashboard in your default browser when braid starts. Skipped in CI, over SSH, and on Linux with no display. |
 
 ## License
 

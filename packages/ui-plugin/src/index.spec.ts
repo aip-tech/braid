@@ -15,8 +15,8 @@ vi.mock("node:fs", async (importOriginal) => {
 	return { ...actual, readFileSync: vi.fn(actual.readFileSync) };
 });
 
-import { readFileSync } from "node:fs";
-import { getBraidVersion, uiPlugin } from "./index.js";
+import { existsSync, readFileSync } from "node:fs";
+import { createUiPlugin, getBraidVersion, uiPlugin } from "./index.js";
 
 /** A minimal fake PluginContext - real HTTP/control-server plumbing is already covered by
  *  braid's own tests; this only needs to prove uiPlugin.register() calls the right context
@@ -155,5 +155,73 @@ describe("uiPlugin", () => {
 		const { ctx } = createFakeContext();
 		uiPlugin.register(ctx, undefined);
 		expect(ctx.log).not.toHaveBeenCalled();
+	});
+});
+
+describe("uiPlugin { open: true }", () => {
+	function ready(emit: ReturnType<typeof createFakeContext>["emit"]) {
+		emit("controlServerReady", {
+			type: "controlServerReady",
+			port: 12345,
+			token: "secret-token",
+		});
+	}
+
+	it("opens the dashboard in the default browser through a page that holds the token, not a command line", () => {
+		const launch = vi.fn();
+		const plugin = createUiPlugin({ launch, platform: "darwin", env: {} });
+		const { ctx, emit } = createFakeContext();
+		plugin.register(ctx, { open: true });
+		expect(launch).not.toHaveBeenCalled();
+
+		ready(emit);
+		expect(launch).toHaveBeenCalledTimes(1);
+		const [command, args] = launch.mock.calls[0];
+		expect(command).toBe("open");
+		expect(args).toEqual([expect.stringMatching(/^file:\/\//)]);
+		expect(args.join(" ")).not.toContain("secret-token");
+		expect(readFileSync(fileURLToPath(args[0]), "utf8")).toContain(
+			"http://127.0.0.1:12345/#token=secret-token",
+		);
+		// Only the usual link is logged.
+		expect(ctx.log).toHaveBeenCalledTimes(1);
+
+		// The page holding the token goes when braid stops.
+		emit("daemonStopped", { type: "daemonStopped" });
+		expect(existsSync(fileURLToPath(args[0]))).toBe(false);
+	});
+
+	it("says why it isn't opening a browser where there's nowhere to show one", () => {
+		const launch = vi.fn();
+		const plugin = createUiPlugin({ launch, platform: "linux", env: {} });
+		const { ctx, emit } = createFakeContext();
+		plugin.register(ctx, { open: true });
+		ready(emit);
+		expect(launch).not.toHaveBeenCalled();
+		expect(ctx.log).toHaveBeenCalledWith("not opening the browser: no display");
+	});
+
+	it("says so, and carries on, when the opener can't run", () => {
+		const plugin = createUiPlugin({
+			launch: (_command, _args, onError) =>
+				onError(new Error("spawn xdg-open ENOENT")),
+			platform: "linux",
+			env: { DISPLAY: ":0" },
+		});
+		const { ctx, emit } = createFakeContext();
+		plugin.register(ctx, { open: true });
+		ready(emit);
+		expect(ctx.log).toHaveBeenCalledWith(
+			"couldn't open the browser: spawn xdg-open ENOENT",
+		);
+		emit("daemonStopped", { type: "daemonStopped" });
+	});
+
+	it("leaves the browser alone without the option", () => {
+		const launch = vi.fn();
+		const { ctx, emit } = createFakeContext();
+		createUiPlugin({ launch, platform: "darwin", env: {} }).register(ctx, {});
+		ready(emit);
+		expect(launch).not.toHaveBeenCalled();
 	});
 });
