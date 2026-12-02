@@ -5,6 +5,58 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); this
 project is pre-1.0, so backwards-incompatible changes can land in a minor
 version bump.
 
+## [Unreleased]
+
+Every way a process restarts (a manual restart, a `dependsOn` cascade, a
+file change, `autoRestart`) now goes through one place in the daemon, and
+each restart starts a fresh wrapper process for the new run. Restarts,
+stops and the hooks around them now behave the same whichever started
+them, and several races between them are gone.
+
+### Upgrading from 0.10
+
+- **Plugins listening to `processRestart`** now hear it for every
+  restart, not only watch-triggered and `autoRestart` ones, followed by
+  the old run's `processExit` and the new run's `processStart`.
+- **Plugins reading `processExit`** get the app's own exit code and
+  signal, and get one for every run that ends, including each restart.
+- **`stopProcess` no longer answers `"busy"` during a restart:** the stop
+  wins and cancels the restart. `"busy"` now means the process is
+  already stopping or the stack is shutting down.
+
+### Changed
+
+- Stopping a process in the middle of a restart cancels the restart,
+  including any `beforeRestart`, `dependsOn.run` or `onRestart` hook
+  still running or retrying.
+- Stopping a process that's still waiting on `startAfter` keeps it
+  stopped when its wait ends. Anything that `startAfter`s it keeps
+  waiting until it's started and ready.
+- A process you stopped stays stopped: a `dependsOn` restart no longer
+  brings it back.
+- Restart requests that arrive while a process is already restarting are
+  folded into that restart, or run once straight after it, instead of
+  being dropped. Two saves in quick succession, or a diamond of
+  `dependsOn`, now always end with the latest code running.
+- A restart request while a process is still starting up (waiting for
+  `readyPattern`, or running `onRestart`) restarts it at once.
+- A file change while `autoRestart` is waiting to retry restarts the
+  process at once and starts its crash count again.
+- A `dependsOn.run` hook that keeps failing no longer leaves its process
+  stopped until a manual restart: the next file change or dependency
+  restart tries again, as `beforeRestart` already did.
+- A wrapper process that dies without reporting (a `kill -9`, the OOM
+  killer) goes through `autoRestart` when that's on, instead of always
+  stopping the stack.
+- `pid`, `startedAt` and uptime in `braid status` and the dashboard reset
+  on every restart, watch-triggered ones included. `alive` is false while
+  a watched process sits exited, waiting for its next change.
+- Stopping a process left stopped by a failing hook answers `"ok"`
+  rather than `"unknown"`, and keeps it stopped through later file
+  changes.
+- The logger rotates a process's log on every restart, not only on
+  watch-triggered ones.
+
 ## [0.10.0] - 2026-10-22
 
 A hardening release, from a full code review. braid no longer dies or

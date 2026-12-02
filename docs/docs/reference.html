@@ -134,7 +134,7 @@
 					<section class="option">
 						<h3 id="dependson"><code>dependsOn</code></h3>
 						<dl class="option-meta"><div><dt>Type</dt><dd><code>{ processes: string[]; run?: RestartHook }</code></dd></div></dl>
-						<p>Restart this process whenever one of the named processes restarts, once that process is ready. <code>run</code> executes after this process stops and before it starts again.</p>
+						<p>Restart this process whenever one of the named processes restarts, once that process is ready. <code>run</code> executes after this process stops and before it starts again. A process you've stopped is left alone.</p>
 					</section>
 					<section class="option">
 						<h3 id="onrestart"><code>onRestart</code></h3>
@@ -144,7 +144,7 @@
 					<section class="option">
 						<h3 id="beforerestart"><code>beforeRestart</code></h3>
 						<dl class="option-meta"><div><dt>Type</dt><dd><code>RestartHook</code></dd></div></dl>
-						<p>A command to run after a watch-triggered stop and before the fresh start, such as regenerating code the new process needs. Requires <code>watch</code>. If it keeps failing, the process stays stopped until the next change.</p>
+						<p>A command to run after a watch-triggered stop and before the fresh start, such as regenerating code the new process needs. Requires <code>watch</code>. If it keeps failing, the process stays stopped until the next change, <code>dependsOn</code> restart or manual restart.</p>
 					</section>
 					<section class="option">
 						<h3 id="autostart"><code>autoStart</code></h3>
