@@ -1,7 +1,6 @@
 import type { ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { colorize } from "./prefix.js";
 
 vi.mock("node:child_process", () => ({ spawn: vi.fn() }));
 vi.mock("tree-kill", () => ({ default: vi.fn() }));
@@ -41,6 +40,7 @@ describe("runWorker", () => {
 	let sentMessages: unknown[];
 	// "app" messages (the app's pid) are recorded separately from the exit report.
 	let appMessages: unknown[];
+	let notices: string[];
 	let exitCalls: Array<number | undefined>;
 	let originalSend: typeof process.send;
 	let streamErrorListeners: Array<[NodeJS.WriteStream, unknown[]]>;
@@ -70,6 +70,7 @@ describe("runWorker", () => {
 		stderrWrites = [];
 		sentMessages = [];
 		appMessages = [];
+		notices = [];
 		exitCalls = [];
 		originalSend = process.send;
 		streamErrorListeners = [
@@ -121,8 +122,9 @@ describe("runWorker", () => {
 			recordInto(stderrWrites) as typeof process.stderr.write,
 		);
 		process.send = ((message: unknown, callback?: () => void) => {
-			if ((message as { type?: string }).type === "app")
-				appMessages.push(message);
+			const { type, text } = message as { type?: string; text?: string };
+			if (type === "app") appMessages.push(message);
+			else if (type === "notice") notices.push(text as string);
 			else sentMessages.push(message);
 			callback?.();
 			return true;
@@ -177,48 +179,25 @@ describe("runWorker", () => {
 
 		it("doesn't pass braid's own internal variables on to the app", () => {
 			process.env.BRAID_CONFIG = '{"name":"web"}';
-			process.env.BRAID_LOG_TIMESTAMPS = "";
 			try {
 				runWorker({ name: "web", command: "node" });
 				expect(spawnCalls[0].options.env).not.toHaveProperty("BRAID_CONFIG");
-				expect(spawnCalls[0].options.env).not.toHaveProperty(
-					"BRAID_LOG_TIMESTAMPS",
-				);
 			} finally {
 				delete process.env.BRAID_CONFIG;
-				delete process.env.BRAID_LOG_TIMESTAMPS;
 			}
 		});
 
-		it("prefixes and forwards the app's stdout/stderr to this process's own streams", () => {
-			runWorker({ name: "web", command: "node" });
-			const child = lastChild();
-			child.stdout.emit("data", Buffer.from("hello\n"));
-			child.stderr.emit("data", Buffer.from("oops\n"));
-			expect(stdoutWrites.join("")).toBe(
-				`${colorize("[web]", undefined)} hello\n`,
-			);
-			expect(stderrWrites.join("")).toBe(
-				`${colorize("[web]", undefined)} oops\n`,
-			);
-		});
-
-		it("uses the configured color for the line prefix", () => {
+		it("forwards the app's stdout/stderr to this process's own streams exactly as written", () => {
 			runWorker({ name: "web", command: "node", color: "blue" });
-			lastChild().stdout.emit("data", Buffer.from("hi\n"));
-			expect(stdoutWrites.join("")).toBe(`${colorize("[web]", "blue")} hi\n`);
+			const child = lastChild();
+			child.stdout.emit("data", Buffer.from("hel"));
+			child.stdout.emit("data", Buffer.from("lo\n"));
+			child.stderr.emit("data", Buffer.from("oops\n"));
+			expect(stdoutWrites).toEqual(["hel", "lo\n"]);
+			expect(stderrWrites).toEqual(["oops\n"]);
 		});
 
-		it("prepends a timestamp to every line when asked to", () => {
-			runWorker({ name: "web", command: "node" }, true);
-			lastChild().stdout.emit("data", Buffer.from("hello\n"));
-			expect(stdoutWrites[0]).toMatch(/\d{2}:\d{2}:\d{2}\.\d{3}/);
-			expect(stdoutWrites[0]).toContain(
-				`${colorize("[web]", undefined)} hello\n`,
-			);
-		});
-
-		it("reports how the app exited only after its last output, flushing a trailing partial line, then exits 0", async () => {
+		it("reports how the app exited only after its last output, then exits 0", async () => {
 			runWorker({ name: "web", command: "node" });
 			const child = lastChild();
 			child.stdout.emit("data", Buffer.from("partial-no-newline"));
@@ -228,9 +207,7 @@ describe("runWorker", () => {
 			expect(sentMessages).toEqual([]);
 			child.emit("close", 3, null);
 			await vi.advanceTimersByTimeAsync(0);
-			expect(stdoutWrites.join("")).toBe(
-				`${colorize("[web]", undefined)} partial-no-newline\n`,
-			);
+			expect(stdoutWrites.join("")).toBe("partial-no-newline");
 			expect(stderrWrites.join("")).toContain("last words");
 			expect(sentMessages).toEqual([
 				{ source: "braid-worker", type: "exit", code: 3, signal: null },
@@ -292,7 +269,7 @@ describe("runWorker", () => {
 				{ pid: app.pid, signal: "SIGTERM" },
 				{ pid: app.pid, signal: "SIGKILL" },
 			]);
-			expect(stderrWrites.join("")).toContain(
+			expect(notices.join("\n")).toContain(
 				"did not exit within 300ms of SIGTERM; sending SIGKILL",
 			);
 			finish(app, null, "SIGKILL");
@@ -304,7 +281,7 @@ describe("runWorker", () => {
 			runWorker({ name: "web", command: "node", stopTimeoutMs: 300 });
 			process.emit("SIGTERM");
 			await vi.advanceTimersByTimeAsync(300 + SIGKILL_EXIT_WAIT_MS);
-			expect(stderrWrites.join("")).toContain("giving up waiting on it");
+			expect(notices.join("\n")).toContain("giving up waiting on it");
 			expect(sentMessages).toEqual([
 				{
 					source: "braid-worker",
@@ -367,7 +344,7 @@ describe("runWorker", () => {
 			expect(treeKillCalls).toEqual([]);
 		});
 
-		it("reports a spawn error (e.g. ENOENT), prefixed into the process's own log", async () => {
+		it("reports a spawn error (e.g. ENOENT) as a notice for the process's log, then as the exit", async () => {
 			runWorker({ name: "web", command: "not-a-binary" });
 			lastChild().emit(
 				"error",
@@ -376,9 +353,11 @@ describe("runWorker", () => {
 				}),
 			);
 			await vi.advanceTimersByTimeAsync(0);
-			expect(stderrWrites.join("")).toContain(
+			expect(notices.join("\n")).toContain(
 				'braid: failed to start "not-a-binary": spawn not-a-binary ENOENT',
 			);
+			// Never mixed into the app's own output.
+			expect(stderrWrites).toEqual([]);
 			expect(sentMessages).toEqual([
 				{
 					source: "braid-worker",
@@ -451,9 +430,19 @@ describe("runWorker", () => {
 			worker.fatal(new Error("worker bug"));
 
 			expect(killSpy).toHaveBeenCalledWith(-app.pid, "SIGKILL");
-			expect(stderrWrites.join("")).toContain(
+			expect(notices.join("\n")).toContain(
 				"braid: worker internal error: Error: worker bug",
 			);
+			expect(exitCalls).toEqual([1]);
+		});
+
+		it("still exits 1 when it can't even send its notice", () => {
+			vi.spyOn(process, "kill").mockImplementation(() => true);
+			const worker = runWorker({ name: "web", command: "node" });
+			process.send = (() => {
+				throw new Error("channel closed");
+			}) as unknown as typeof process.send;
+			worker.fatal(new Error("worker bug"));
 			expect(exitCalls).toEqual([1]);
 		});
 
@@ -463,7 +452,7 @@ describe("runWorker", () => {
 			});
 			const worker = runWorker({ name: "web", command: "node" });
 			worker.fatal("a string");
-			expect(stderrWrites.join("")).toContain(
+			expect(notices.join("\n")).toContain(
 				"braid: worker internal error: a string",
 			);
 
@@ -481,7 +470,7 @@ describe("runWorker", () => {
 			const noStack = new Error("no stack");
 			noStack.stack = undefined;
 			noApp.fatal(noStack);
-			expect(stderrWrites.join("")).toContain(
+			expect(notices.join("\n")).toContain(
 				"braid: worker internal error: no stack",
 			);
 			expect(exitCalls).toEqual([1, 1]);

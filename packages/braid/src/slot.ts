@@ -5,6 +5,7 @@ import {
 	DEFAULT_READY_TIMEOUT_MS,
 	DEFAULT_RESTART_DELAY_MS,
 } from "./defaults.js";
+import { stripAnsi } from "./prefix.js";
 import type {
 	PluginLifecycleEvent,
 	ProcessActionResult,
@@ -317,7 +318,8 @@ export function createSlot(config: ProcessConfig, deps: SlotDeps): Slot {
 				deps.notify({ type: "appStarted", appPid: event.pid });
 				return;
 			case "output":
-				if (!readyPattern?.test(event.text)) return;
+				// The app's own colors would otherwise sit between the words a pattern looks for.
+				if (!readyPattern?.test(stripAnsi(event.text))) return;
 				if (!firstReadySettled && firstStartWaits) settleFirstReady(false);
 				if (thisRun.awaitingReady && run === thisRun) {
 					thisRun.awaitingReady = false;

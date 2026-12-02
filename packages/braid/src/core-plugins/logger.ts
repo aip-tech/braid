@@ -1,13 +1,19 @@
 import { existsSync, mkdirSync, readFileSync, renameSync } from "node:fs";
 import type { ServerResponse } from "node:http";
 import { join } from "node:path";
-import { StringDecoder } from "node:string_decoder";
 import SonicBoom from "sonic-boom";
 import { DEFAULT_LOG_MAX_SIZE_BYTES } from "../config.js";
-import { stripAnsi } from "../prefix.js";
+import { renderLine, stripAnsi } from "../prefix.js";
 import type { BraidPlugin } from "../types.js";
 
-type LoggerOptions = { dir?: string; maxSizeBytes?: number };
+type LoggerOptions = {
+	dir?: string;
+	maxSizeBytes?: number;
+	/** Each process's configured color, by name, for its `[name]` tag. */
+	colors?: Record<string, string | undefined>;
+	/** Put a timestamp before each line. */
+	timestamps?: boolean;
+};
 // sonic-boom's own backpressure ceiling - a safety net against unbounded buffering, not rotation.
 const MAX_BUFFERED_BYTES = 10 * 1024 * 1024;
 const HEARTBEAT_INTERVAL_MS = 20_000;
@@ -29,16 +35,6 @@ type Destination = {
 	 * ordinary append (see the history route below for how a one-generation gap is reinterpreted).
 	 */
 	generation: number;
-	/** Buffers a chunk that might end mid-line, so a `json` follower only ever gets whole lines to
-	 *  frame - a raw stdout/stderr chunk from the OS pipe isn't guaranteed to align with the
-	 *  complete-line writes `linePrefixer` made on the sending side. Plain-text followers and the
-	 *  persisted file don't need this: they just relay/append bytes as they arrive, line boundaries
-	 *  irrelevant. Only ever updated while at least one `json` follower exists for this name (see
-	 *  the processOutput handler) - nothing is lost by not tracking it while nobody's watching that
-	 *  way, since a newly-connecting json follower only cares about lines from here on anyway. */
-	jsonPendingLine: string;
-	/** Reassembles a multi-byte character that the pipe split across two chunks. */
-	decoder: StringDecoder;
 };
 
 /** A live `/api/logs?follow=true` subscriber - `json` picked per-connection (via its own `?json=`
@@ -142,20 +138,6 @@ export const loggerPlugin: BraidPlugin = {
 			];
 		}
 
-		/** Splits `chunk` on `destination`'s own pending-partial-line buffer, returning only the
-		 *  now-complete lines and carrying the trailing partial (if any) forward. */
-		function splitCompleteLines(
-			destination: Destination,
-			chunk: string,
-		): string[] {
-			const combined = destination.jsonPendingLine + chunk;
-			const parts = combined.split("\n");
-			// istanbul ignore next -- String.split always returns at least one element, so pop() here
-			// can never actually be undefined.
-			destination.jsonPendingLine = parts.pop() ?? "";
-			return parts;
-		}
-
 		// Created lazily on first output, not at register() time, since no process has forked yet.
 		function getOrCreateDestination(name: string): Destination {
 			const existing = destinations.get(name);
@@ -183,8 +165,6 @@ export const loggerPlugin: BraidPlugin = {
 				bytesWritten: 0,
 				ended: false,
 				generation: rotated ? 1 : 0,
-				jsonPendingLine: "",
-				decoder: new StringDecoder("utf8"),
 			};
 			destinations.set(name, destination);
 			return destination;
@@ -192,7 +172,7 @@ export const loggerPlugin: BraidPlugin = {
 
 		function rotateNow(name: string): void {
 			const destination = destinations.get(name);
-			// istanbul ignore if -- both call sites (the processOutput size-threshold check and the
+			// istanbul ignore if -- both call sites (the processLine size-threshold check and the
 			// processRestart handler, which calls getOrCreateDestination first) only ever reach this
 			// after a destination for `name` already exists.
 			if (!destination) return;
@@ -209,33 +189,34 @@ export const loggerPlugin: BraidPlugin = {
 		}, HEARTBEAT_INTERVAL_MS);
 		heartbeat.unref();
 
-		ctx.on("processOutput", (event) => {
+		ctx.on("processLine", (event) => {
 			const destination = getOrCreateDestination(event.name);
 			// Once shutting down, there's nowhere useful left to persist this to anyway.
 			if (destination.ended) return;
-			// Decoded per destination, not per chunk: a multi-byte character split across two
-			// chunks would otherwise become two U+FFFD replacement characters (see linePrefixer).
-			const text = destination.decoder.write(event.chunk);
-			destination.stream.write(text);
-			destination.bytesWritten += Buffer.byteLength(text);
+			const rendered = renderLine(event, {
+				name: event.name,
+				color: options.colors?.[event.name],
+				timestamps: options.timestamps,
+			});
+			destination.stream.write(rendered);
+			destination.bytesWritten += Buffer.byteLength(rendered);
 			if (destination.bytesWritten >= maxSizeBytes) {
 				rotateNow(event.name);
 			}
 
-			const relevant = followersFor(event.name);
-			// json followers all share one lazily-computed split of this same chunk, computed at
-			// most once regardless of how many json followers are watching - see splitCompleteLines.
-			let framedLines: string[] | undefined;
-			for (const follower of relevant) {
+			// A json follower gets the line as history reads it back from the file: rendered, colors
+			// stripped.
+			let framed: string | undefined;
+			for (const follower of followersFor(event.name)) {
 				if (!follower.json) {
-					follower.res.write(text);
+					follower.res.write(rendered);
 					continue;
 				}
-				framedLines ??= splitCompleteLines(destination, text).map(
-					(line) =>
-						`${JSON.stringify({ name: event.name, text: stripAnsi(line) })}\n`,
-				);
-				for (const framed of framedLines) follower.res.write(framed);
+				framed ??= `${JSON.stringify({
+					name: event.name,
+					text: stripAnsi(rendered.slice(0, -1)),
+				})}\n`;
+				follower.res.write(framed);
 			}
 		});
 

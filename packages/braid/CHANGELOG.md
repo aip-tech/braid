@@ -23,9 +23,19 @@ them, and several races between them are gone.
 - **`stopProcess` no longer answers `"busy"` during a restart:** the stop
   wins and cancels the restart. `"busy"` now means the process is
   already stopping or the stack is shutting down.
+- **Plugins listening to `processOutput`** should move to the new
+  `processLine` event, which gives one line at a time with its text,
+  source (`"app"`, `"hook"` or `"braid"`) and arrival time kept
+  separate. `processOutput` still fires, now always one whole line per
+  event, and will be removed in 0.12.
 - **`WorkerStatusMessage` is no longer exported.** It described the
   internal messages between the daemon and its wrapper processes, which
   are not part of the plugin API.
+
+### Added
+
+- `processLine` plugin event: one line of a process's log, with its
+  `text`, `source` and arrival time `at`.
 
 ### Changed
 
@@ -59,6 +69,11 @@ them, and several races between them are gone.
   changes.
 - The logger rotates a process's log on every restart, not only on
   watch-triggered ones.
+- An app line starting with `braid: ` is now treated as the app's own
+  output, so it can match `readyPattern`. braid's own messages no
+  longer travel in the app's output stream.
+- A line longer than 64K characters is split into several lines instead
+  of only its last 8KB being checked against `readyPattern`.
 - Stopping an app that ignores SIGTERM and is slow to die after SIGKILL
   no longer risks braid killing its wrapper process just as it reports
   the exit, which made the stop look like a crash. The daemon now waits

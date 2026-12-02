@@ -2952,6 +2952,48 @@ describe("stopFromPidfile", () => {
 		expect(stubborn.signalCode).toBe("SIGKILL");
 	}, 15000);
 
+	it("gives plugins each line as processLine, and still as rendered processOutput bytes", async () => {
+		const out = join(tmpDir, "events.ndjson");
+		const exitCode = await runManager(
+			[
+				{
+					name: "solo",
+					command: "node",
+					args: ["-e", "console.log('hello')"],
+					color: "blue",
+				},
+			],
+			pidfilePath,
+			{
+				plugins: [
+					[join(FIXTURES, "plugins", "record-output-plugin.js"), { out }],
+				],
+				configPath: join(tmpDir, "braid.config.ts"),
+			},
+		);
+		expect(exitCode).toBe(0);
+		const events = readFileSync(out, "utf8")
+			.trim()
+			.split("\n")
+			.map((line) => JSON.parse(line));
+		expect(events).toEqual([
+			{
+				type: "processLine",
+				name: "solo",
+				stream: "stdout",
+				source: "app",
+				text: "hello",
+				at: expect.any(Number),
+			},
+			{
+				type: "processOutput",
+				name: "solo",
+				stream: "stdout",
+				chunk: "\u001b[34m[solo]\u001b[0m hello\n",
+			},
+		]);
+	}, 10000);
+
 	it("lets a plugin shut the daemon down once it's up, but ignores a call made during register()", async () => {
 		const stderr = vi.spyOn(process.stderr, "write");
 		const configPath = join(tmpDir, "braid.config.ts");

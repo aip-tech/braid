@@ -7,19 +7,19 @@ import {
 	DEFAULT_HOOK_RETRY_DELAY_MS,
 	DEFAULT_STOP_TIMEOUT_MS,
 } from "./defaults.js";
-import { linePrefixer } from "./prefix.js";
+import { lineSplitter } from "./line-splitter.js";
 import type { RestartHook } from "./types.js";
 
+/** Receives each line a hook prints, without its newline, under its process's name. */
 export type HookOutputSink = (
 	name: string,
 	stream: "stdout" | "stderr",
-	line: string,
+	text: string,
 ) => void;
 
 export type HookRunOptions = {
-	/** The process the hook belongs to: its output is prefixed and logged under this name. */
+	/** The process the hook belongs to: its output is logged under this name. */
 	name: string;
-	color?: string;
 	/** The directory `hook.cwd` is joined onto (or used as-is when the hook sets none). */
 	cwd: string;
 	/** The base environment - braid's internal variables are stripped from it. */
@@ -36,11 +36,9 @@ export type HookRunner = {
 
 export function createHookRunner({
 	emitOutput,
-	timestamps = false,
 	killTimeoutMs = DEFAULT_STOP_TIMEOUT_MS,
 }: {
 	emitOutput: HookOutputSink;
-	timestamps?: boolean;
 	/** How long an aborted hook gets after SIGTERM before SIGKILL. */
 	killTimeoutMs?: number;
 }): HookRunner {
@@ -49,15 +47,10 @@ export function createHookRunner({
 		options: HookRunOptions,
 	): Promise<boolean> {
 		return new Promise((resolve) => {
-			const prefixer = (stream: "stdout" | "stderr") =>
-				linePrefixer(
-					(line) => emitOutput(options.name, stream, line),
-					options.name,
-					options.color,
-					timestamps,
-				);
-			const stdout = prefixer("stdout");
-			const stderr = prefixer("stderr");
+			const lines = (stream: "stdout" | "stderr") =>
+				lineSplitter((text) => emitOutput(options.name, stream, text));
+			const stdout = lines("stdout");
+			const stderr = lines("stderr");
 			const child = spawn(hook.command, hook.args ?? [], {
 				cwd: hook.cwd ? join(options.cwd, hook.cwd) : options.cwd,
 				env: childEnv(options.env),

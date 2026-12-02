@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { ProcessConfig } from "./types.js";
 import {
+	type ChannelLine,
 	createWorkerSpawner,
 	type WorkerConnection,
 	type WorkerEvent,
@@ -31,13 +32,13 @@ async function waitFor(check: () => boolean, timeoutMs = 8000): Promise<void> {
 describe("createWorkerSpawner", () => {
 	let dir: string;
 	let events: WorkerEvent[];
-	let chunks: string[];
+	let logged: ChannelLine[];
 	let connections: WorkerConnection[];
 
 	beforeEach(() => {
 		dir = mkdtempSync(join(tmpdir(), "braid-channel-"));
 		events = [];
-		chunks = [];
+		logged = [];
 		connections = [];
 	});
 
@@ -55,7 +56,7 @@ describe("createWorkerSpawner", () => {
 				...extra,
 			},
 			baseCwd: dir,
-			emitOutput: (_stream, chunk) => chunks.push(chunk.toString()),
+			emitLine: (line) => logged.push(line),
 		});
 		const connection = spawnWorker((event) => events.push(event));
 		connections.push(connection);
@@ -92,8 +93,41 @@ describe("createWorkerSpawner", () => {
 			exit: { code: 1, signal: null },
 		});
 		expect(events.at(-1)).toMatchObject({ type: "gone", reported: true });
-		// The logs get the decorated lines; readiness gets the app's own text.
-		expect(chunks.join("")).toContain("[app] line 0");
+		// The logs get the same lines.
+		expect(logged.filter((line) => line.source === "app")).toHaveLength(200);
+		expect(logged[0]).toEqual({
+			stream: "stderr",
+			source: "app",
+			text: "line 0",
+		});
+	});
+
+	it("passes on the app's text exactly, even a line that looks like one of braid's notices", async () => {
+		spawnApp(
+			"console.log('braid: hello'); console.log('\\x1b[32mgreen\\x1b[0m')",
+		);
+		await waitFor(gone);
+		expect(
+			events
+				.filter((event) => event.type === "output")
+				.map((event) => (event as { text: string }).text),
+		).toEqual(["braid: hello", "\x1b[32mgreen\x1b[0m"]);
+	});
+
+	it("delivers a last line with no newline before the exit report", async () => {
+		spawnApp("process.stdout.write('one\\nBye'); process.exitCode = 2");
+		await waitFor(gone);
+		expect(types().slice(-4)).toEqual([
+			"output",
+			"output",
+			"appExited",
+			"gone",
+		]);
+		expect(events.at(-3)).toEqual({
+			type: "output",
+			stream: "stdout",
+			text: "Bye",
+		});
 	});
 
 	it("reports the app's pid first, and leaves braid's own notices out of the output lines", async () => {
@@ -156,12 +190,23 @@ describe("createWorkerSpawner", () => {
 		const spawnWorker = createWorkerSpawner({
 			config: { name: "app", command: "braid-no-such-command" },
 			baseCwd: dir,
-			emitOutput: () => {},
+			emitLine: (line) => logged.push(line),
 		});
 		connections.push(spawnWorker((event) => events.push(event)));
 		await waitFor(gone);
 		expect(events.find((event) => event.type === "appExited")).toMatchObject({
 			exit: { code: null, spawnError: expect.stringContaining("ENOENT") },
 		});
+		// The worker's notice goes to the log as braid's, never as the app's output.
+		expect(logged).toEqual([
+			{
+				stream: "stderr",
+				source: "braid",
+				text: expect.stringMatching(
+					/^braid: failed to start "braid-no-such-command": .*ENOENT/,
+				),
+			},
+		]);
+		expect(types()).not.toContain("output");
 	});
 });

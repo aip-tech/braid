@@ -1,5 +1,11 @@
 import { EventEmitter } from "node:events";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+	appendFileSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -24,7 +30,11 @@ const WORKERS = [
 	},
 ];
 
-async function createHarness(options?: { maxSizeBytes?: number }) {
+async function createHarness(options?: {
+	maxSizeBytes?: number;
+	colors?: Record<string, string>;
+	timestamps?: boolean;
+}) {
 	const tmpDir = mkdtempSync(join(tmpdir(), "braid-logger-test-"));
 	const emitter = new EventEmitter();
 	const controlServer = createControlServer();
@@ -40,6 +50,8 @@ async function createHarness(options?: { maxSizeBytes?: number }) {
 	await loggerPlugin.register(contextFor("core:logger"), {
 		dir: tmpDir,
 		maxSizeBytes: options?.maxSizeBytes,
+		colors: options?.colors,
+		timestamps: options?.timestamps,
 	});
 	const { port } = await controlServer.listen();
 
@@ -56,13 +68,24 @@ async function createHarness(options?: { maxSizeBytes?: number }) {
 	};
 }
 
+/**
+ * Emits each line of `text` as a `processLine`, the way the manager does. A leading `[name] ` is
+ * what the logger renders, so it's dropped from the line's own text.
+ */
 function emitOutput(emitter: EventEmitter, name: string, text: string): void {
-	emitter.emit("processOutput", {
-		type: "processOutput",
-		name,
-		stream: "stdout",
-		chunk: Buffer.from(text),
-	});
+	const lines = text.split("\n");
+	if (lines.at(-1) === "") lines.pop();
+	const tag = `[${name}] `;
+	for (const line of lines) {
+		emitter.emit("processLine", {
+			type: "processLine",
+			name,
+			stream: "stdout",
+			source: "app",
+			text: line.startsWith(tag) ? line.slice(tag.length) : line,
+			at: Date.now(),
+		});
+	}
 }
 
 type HistoryResponse = { lines: string[]; cursor: string | null };
@@ -91,10 +114,29 @@ async function fetchHistory(
 }
 
 describe("core:logger plugin", () => {
-	it("writes processOutput chunks to a per-process log file", async () => {
+	it("writes each line to a per-process log file, tagged with its name", async () => {
 		const h = await createHarness();
 		emitOutput(h.emitter, "web", "[web] hello\n");
 		expect(readFileSync(h.logPath("web"), "utf8")).toBe("[web] hello\n");
+		await h.cleanup();
+	});
+
+	it("renders each line with its process's color and, when asked, the time it arrived", async () => {
+		const h = await createHarness({
+			colors: { web: "blue" },
+			timestamps: true,
+		});
+		h.emitter.emit("processLine", {
+			type: "processLine",
+			name: "web",
+			stream: "stderr",
+			source: "hook",
+			text: "built",
+			at: new Date(2026, 0, 1, 9, 5, 3, 42).getTime(),
+		});
+		expect(readFileSync(h.logPath("web"), "utf8")).toBe(
+			"\u001b[90m09:05:03.042\u001b[0m \u001b[34m[web]\u001b[0m built\n",
+		);
 		await h.cleanup();
 	});
 
@@ -109,23 +151,6 @@ describe("core:logger plugin", () => {
 		expect(readFileSync(h.logPath("web"), "utf8")).toBe(
 			"[web] running\n[web] flushing state, bye\n",
 		);
-		await h.cleanup();
-	});
-
-	it("keeps a multi-byte character intact when the pipe splits it across two chunks", async () => {
-		const h = await createHarness();
-		const bytes = Buffer.from("[web] 日本語 ok\n");
-		// Split inside "本" (3 bytes: e6 9c ac).
-		const cut = Buffer.from("[web] 日").length + 1;
-		for (const chunk of [bytes.subarray(0, cut), bytes.subarray(cut)]) {
-			h.emitter.emit("processOutput", {
-				type: "processOutput",
-				name: "web",
-				stream: "stdout",
-				chunk,
-			});
-		}
-		expect(readFileSync(h.logPath("web"), "utf8")).toBe("[web] 日本語 ok\n");
 		await h.cleanup();
 	});
 
@@ -152,7 +177,7 @@ describe("core:logger plugin", () => {
 
 			expect(
 				readFileSync(join(tmpDir, ".braid", "logs", "web.log"), "utf8"),
-			).toBe("hello\n");
+			).toBe("[web] hello\n");
 
 			await controlServer.close();
 		} finally {
@@ -173,8 +198,8 @@ describe("core:logger plugin", () => {
 
 		const rotated = readFileSync(`${h.logPath("web")}.1`, "utf8");
 		const active = readFileSync(h.logPath("web"), "utf8");
-		expect(rotated).toBe(chunk1 + chunk2);
-		expect(active).toBe(chunk3);
+		expect(rotated).toBe(`[web] ${chunk1}[web] ${chunk2}`);
+		expect(active).toBe(`[web] ${chunk3}`);
 		await h.cleanup();
 	});
 
@@ -185,9 +210,11 @@ describe("core:logger plugin", () => {
 		emitOutput(h.emitter, "web", "after restart\n");
 
 		expect(readFileSync(`${h.logPath("web")}.1`, "utf8")).toBe(
-			"before restart\n",
+			"[web] before restart\n",
 		);
-		expect(readFileSync(h.logPath("web"), "utf8")).toBe("after restart\n");
+		expect(readFileSync(h.logPath("web"), "utf8")).toBe(
+			"[web] after restart\n",
+		);
 		await h.cleanup();
 	});
 
@@ -226,8 +253,12 @@ describe("core:logger plugin", () => {
 		await controlServer2.listen();
 		emitOutput(emitter2, "web", "run two\n");
 
-		expect(readFileSync(join(tmpDir, "web.log.1"), "utf8")).toBe("run one\n");
-		expect(readFileSync(join(tmpDir, "web.log"), "utf8")).toBe("run two\n");
+		expect(readFileSync(join(tmpDir, "web.log.1"), "utf8")).toBe(
+			"[web] run one\n",
+		);
+		expect(readFileSync(join(tmpDir, "web.log"), "utf8")).toBe(
+			"[web] run two\n",
+		);
 
 		await controlServer2.close();
 		rmSync(tmpDir, { recursive: true, force: true });
@@ -241,7 +272,7 @@ describe("core:logger plugin", () => {
 				headers: { Authorization: `Bearer ${h.token}` },
 			});
 			expect(res.status).toBe(200);
-			expect(await res.text()).toBe("line one\nline two\n");
+			expect(await res.text()).toBe("[web] line one\n[web] line two\n");
 			await h.cleanup();
 		});
 
@@ -252,7 +283,7 @@ describe("core:logger plugin", () => {
 				`http://127.0.0.1:${h.port}/api/logs?name=web&lines=2`,
 				{ headers: { Authorization: `Bearer ${h.token}` } },
 			);
-			expect(await res.text()).toBe("three\nfour\n");
+			expect(await res.text()).toBe("[web] three\n[web] four\n");
 			await h.cleanup();
 		});
 
@@ -275,13 +306,15 @@ describe("core:logger plugin", () => {
 				`http://127.0.0.1:${h.port}/api/logs?name=web&lines=not-a-number`,
 				{ headers: { Authorization: `Bearer ${h.token}` } },
 			);
-			expect(await res.text()).toBe("one\ntwo\nthree\n");
+			expect(await res.text()).toBe("[web] one\n[web] two\n[web] three\n");
 			await h.cleanup();
 		});
 
 		it("does not drop the final line of a file with no trailing newline", async () => {
 			const h = await createHarness();
-			emitOutput(h.emitter, "web", "one\ntwo\nthree");
+			// The logger always ends a line; a file from an older braid might not.
+			emitOutput(h.emitter, "web", "one\n");
+			appendFileSync(h.logPath("web"), "two\nthree");
 			const res = await fetch(
 				`http://127.0.0.1:${h.port}/api/logs?name=web&lines=2`,
 				{ headers: { Authorization: `Bearer ${h.token}` } },
@@ -312,10 +345,10 @@ describe("core:logger plugin", () => {
 				reader2.read(),
 			]);
 			expect(Buffer.from(chunk1.value ?? new Uint8Array()).toString()).toBe(
-				"broadcast\n",
+				"[web] broadcast\n",
 			);
 			expect(Buffer.from(chunk2.value ?? new Uint8Array()).toString()).toBe(
-				"broadcast\n",
+				"[web] broadcast\n",
 			);
 
 			h.emitter.emit("daemonStopped", { type: "daemonStopped" });
@@ -377,7 +410,7 @@ describe("core:logger plugin", () => {
 			const { value, done } = await reader.read();
 			expect(done).toBe(false);
 			expect(Buffer.from(value ?? new Uint8Array()).toString()).toBe(
-				"live chunk\n",
+				"[web] live chunk\n",
 			);
 
 			h.emitter.emit("daemonStopped", { type: "daemonStopped" });
@@ -397,7 +430,7 @@ describe("core:logger plugin", () => {
 			const { value, done } = await reader.read();
 			expect(done).toBe(false);
 			expect(Buffer.from(value ?? new Uint8Array()).toString()).toBe(
-				"live chunk\n",
+				"[web] live chunk\n",
 			);
 
 			h.emitter.emit("daemonStopped", { type: "daemonStopped" });
@@ -446,7 +479,7 @@ describe("core:logger plugin", () => {
 				const { value, done } = await reader.read();
 				expect(done).toBe(false);
 				expect(Buffer.from(value ?? new Uint8Array()).toString()).toBe(
-					"still alive\n",
+					"[web] still alive\n",
 				);
 
 				h.emitter.emit("daemonStopped", { type: "daemonStopped" });
@@ -459,7 +492,7 @@ describe("core:logger plugin", () => {
 		describe("?json=true", () => {
 			it("returns one ndjson line per log line, ANSI stripped, for a known process", async () => {
 				const h = await createHarness();
-				emitOutput(h.emitter, "web", "\x1b[34m[web]\x1b[0m one\nplain two\n");
+				emitOutput(h.emitter, "web", "\x1b[34mone\x1b[0m\nplain two\n");
 				const res = await fetch(
 					`http://127.0.0.1:${h.port}/api/logs?name=web&json=true`,
 					{ headers: { Authorization: `Bearer ${h.token}` } },
@@ -475,7 +508,7 @@ describe("core:logger plugin", () => {
 						.map((line) => JSON.parse(line)),
 				).toEqual([
 					{ name: "web", text: "[web] one" },
-					{ name: "web", text: "plain two" },
+					{ name: "web", text: "[web] plain two" },
 				]);
 				await h.cleanup();
 			});
@@ -492,8 +525,8 @@ describe("core:logger plugin", () => {
 					.split("\n")
 					.map((line) => JSON.parse(line));
 				expect(lines).toEqual([
-					{ name: "web", text: "three" },
-					{ name: "web", text: "four" },
+					{ name: "web", text: "[web] three" },
+					{ name: "web", text: "[web] four" },
 				]);
 				await h.cleanup();
 			});
@@ -510,12 +543,12 @@ describe("core:logger plugin", () => {
 					.trim()
 					.split("\n")
 					.map((line) => JSON.parse(line));
-				expect(lines).toContainEqual({ name: "web", text: "a" });
-				expect(lines).toContainEqual({ name: "worker", text: "b" });
+				expect(lines).toContainEqual({ name: "web", text: "[web] a" });
+				expect(lines).toContainEqual({ name: "worker", text: "[worker] b" });
 				await h.cleanup();
 			});
 
-			it("streams live output as framed, ANSI-stripped ndjson to a follow request", async () => {
+			it("streams live output as framed, ANSI-stripped ndjson to a follow request, matching what history returns", async () => {
 				const h = await createHarness();
 				const res = await fetch(
 					`http://127.0.0.1:${h.port}/api/logs?name=web&json=true&follow=true`,
@@ -528,41 +561,13 @@ describe("core:logger plugin", () => {
 				const { value } = await reader.read();
 				expect(
 					JSON.parse(Buffer.from(value ?? new Uint8Array()).toString()),
-				).toEqual({ name: "web", text: "live line" });
+				).toEqual({ name: "web", text: "[web] live line" });
 
 				h.emitter.emit("daemonStopped", { type: "daemonStopped" });
 				await h.cleanup();
 			});
 
-			it("buffers a line split across two chunks instead of framing it as two partial lines", async () => {
-				const h = await createHarness();
-				const res = await fetch(
-					`http://127.0.0.1:${h.port}/api/logs?name=web&json=true&follow=true`,
-					{ headers: { Authorization: `Bearer ${h.token}` } },
-				);
-				const reader = res.body?.getReader();
-				if (!reader) throw new Error("expected a readable response body");
-
-				// Two chunks, neither a complete line on its own - the split must wait for the "\n".
-				emitOutput(h.emitter, "web", "partial-");
-				emitOutput(h.emitter, "web", "line\nsecond\n");
-				const chunk = Buffer.from(
-					(await reader.read()).value ?? new Uint8Array(),
-				).toString();
-				const lines = chunk
-					.trim()
-					.split("\n")
-					.map((line) => JSON.parse(line));
-				expect(lines).toEqual([
-					{ name: "web", text: "partial-line" },
-					{ name: "web", text: "second" },
-				]);
-
-				h.emitter.emit("daemonStopped", { type: "daemonStopped" });
-				await h.cleanup();
-			});
-
-			it("gives a plain-text follower raw bytes and a json follower framed lines from the same event", async () => {
+			it("gives a plain-text follower the rendered line and a json follower a framed one from the same event", async () => {
 				const h = await createHarness();
 				const plainRes = await fetch(
 					`http://127.0.0.1:${h.port}/api/logs?name=web&follow=true`,
@@ -585,12 +590,12 @@ describe("core:logger plugin", () => {
 				]);
 				expect(
 					Buffer.from(plainChunk.value ?? new Uint8Array()).toString(),
-				).toBe("shared\n");
+				).toBe("[web] shared\n");
 				expect(
 					JSON.parse(
 						Buffer.from(jsonChunk.value ?? new Uint8Array()).toString(),
 					),
-				).toEqual({ name: "web", text: "shared" });
+				).toEqual({ name: "web", text: "[web] shared" });
 
 				h.emitter.emit("daemonStopped", { type: "daemonStopped" });
 				await h.cleanup();
@@ -615,7 +620,7 @@ describe("core:logger plugin", () => {
 			);
 			expect(res.status).toBe(200);
 			const body = (await res.json()) as HistoryResponse;
-			expect(body.lines).toEqual(["one", "two"]);
+			expect(body.lines).toEqual(["[web] one", "[web] two"]);
 			await h.cleanup();
 		});
 
@@ -629,7 +634,9 @@ describe("core:logger plugin", () => {
 
 		it("does not drop the final line of a file with no trailing newline", async () => {
 			const h = await createHarness();
-			emitOutput(h.emitter, "web", "one\ntwo\nthree");
+			// The logger always ends a line; a file from an older braid might not.
+			emitOutput(h.emitter, "web", "one\n");
+			appendFileSync(h.logPath("web"), "two\nthree");
 			const { body } = await fetchHistory(h, { name: "web", lines: 2 });
 			expect(body?.lines).toEqual(["two", "three"]);
 			await h.cleanup();
@@ -637,9 +644,9 @@ describe("core:logger plugin", () => {
 
 		it("strips ANSI codes from each line when ?json=true, keeping the same {lines,cursor} shape", async () => {
 			const h = await createHarness();
-			emitOutput(h.emitter, "web", "\x1b[34m[web]\x1b[0m one\nplain two\n");
+			emitOutput(h.emitter, "web", "\x1b[34mone\x1b[0m\nplain two\n");
 			const { body } = await fetchHistory(h, { name: "web", json: true });
-			expect(body?.lines).toEqual(["[web] one", "plain two"]);
+			expect(body?.lines).toEqual(["[web] one", "[web] plain two"]);
 			await h.cleanup();
 		});
 
@@ -648,7 +655,7 @@ describe("core:logger plugin", () => {
 			emitOutput(h.emitter, "web", "one\ntwo\nthree\nfour\nfive\n");
 
 			const page1 = await fetchHistory(h, { name: "web", lines: 2 });
-			expect(page1.body?.lines).toEqual(["four", "five"]);
+			expect(page1.body?.lines).toEqual(["[web] four", "[web] five"]);
 			expect(page1.body?.cursor).not.toBeNull();
 
 			const page2 = await fetchHistory(h, {
@@ -656,7 +663,7 @@ describe("core:logger plugin", () => {
 				lines: 2,
 				before: page1.body?.cursor,
 			});
-			expect(page2.body?.lines).toEqual(["two", "three"]);
+			expect(page2.body?.lines).toEqual(["[web] two", "[web] three"]);
 			expect(page2.body?.cursor).not.toBeNull();
 
 			const page3 = await fetchHistory(h, {
@@ -664,7 +671,7 @@ describe("core:logger plugin", () => {
 				lines: 2,
 				before: page2.body?.cursor,
 			});
-			expect(page3.body?.lines).toEqual(["one"]);
+			expect(page3.body?.lines).toEqual(["[web] one"]);
 			expect(page3.body?.cursor).toBeNull();
 
 			await h.cleanup();
@@ -674,7 +681,7 @@ describe("core:logger plugin", () => {
 			const h = await createHarness();
 			emitOutput(h.emitter, "web", "old one\nold two\nold three\n");
 			const before = await fetchHistory(h, { name: "web", lines: 2 });
-			expect(before.body?.lines).toEqual(["old two", "old three"]);
+			expect(before.body?.lines).toEqual(["[web] old two", "[web] old three"]);
 
 			// Rotates "current" (holding the 3 lines above) into ".1" and starts a fresh "current".
 			h.emitter.emit("processRestart", { type: "processRestart", name: "web" });
@@ -688,7 +695,7 @@ describe("core:logger plugin", () => {
 			// The cursor was minted one generation ago against what's now the backup file - it must
 			// still resolve to "old one" (the line before what page 1 already returned), not to
 			// content from the unrelated fresh "current" file the rotation started.
-			expect(after.body?.lines).toEqual(["old one"]);
+			expect(after.body?.lines).toEqual(["[web] old one"]);
 			expect(after.body?.cursor).toBeNull();
 
 			await h.cleanup();
@@ -704,7 +711,7 @@ describe("core:logger plugin", () => {
 			// rest of the page must come from the backup file the rotation just created instead of
 			// silently returning a short page with no way to page further back.
 			const { body } = await fetchHistory(h, { name: "web", lines: 2 });
-			expect(body?.lines).toEqual(["new one"]);
+			expect(body?.lines).toEqual(["[web] new one"]);
 			expect(body?.cursor).not.toBeNull();
 
 			const next = await fetchHistory(h, {
@@ -712,7 +719,7 @@ describe("core:logger plugin", () => {
 				lines: 2,
 				before: body?.cursor,
 			});
-			expect(next.body?.lines).toEqual(["old two", "old three"]);
+			expect(next.body?.lines).toEqual(["[web] old two", "[web] old three"]);
 
 			await h.cleanup();
 		});
@@ -724,7 +731,7 @@ describe("core:logger plugin", () => {
 			emitOutput(h.emitter, "web", "new one\nnew two\nnew three\n");
 
 			const page1 = await fetchHistory(h, { name: "web", lines: 2 });
-			expect(page1.body?.lines).toEqual(["new two", "new three"]);
+			expect(page1.body?.lines).toEqual(["[web] new two", "[web] new three"]);
 
 			// The cursor points partway into "current" (still the same generation, no new rotation) -
 			// paging back from there only has one more line available in "current" itself; the rest
@@ -735,7 +742,7 @@ describe("core:logger plugin", () => {
 				lines: 2,
 				before: page1.body?.cursor,
 			});
-			expect(page2.body?.lines).toEqual(["new one"]);
+			expect(page2.body?.lines).toEqual(["[web] new one"]);
 			expect(page2.body?.cursor).not.toBeNull();
 
 			const page3 = await fetchHistory(h, {
@@ -743,7 +750,7 @@ describe("core:logger plugin", () => {
 				lines: 2,
 				before: page2.body?.cursor,
 			});
-			expect(page3.body?.lines).toEqual(["old two", "old three"]);
+			expect(page3.body?.lines).toEqual(["[web] old two", "[web] old three"]);
 
 			await h.cleanup();
 		});

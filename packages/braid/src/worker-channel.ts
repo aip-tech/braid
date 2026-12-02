@@ -1,9 +1,8 @@
 import { fork } from "node:child_process";
 import { join } from "node:path";
-import { StringDecoder } from "node:string_decoder";
 import { childEnv } from "./child-env.js";
+import { lineSplitter } from "./line-splitter.js";
 import { siblingModulePath, sourceExecArgv } from "./module-path.js";
-import { appLineText } from "./prefix.js";
 import { killPid, stopChild } from "./stop-child.js";
 import type { ProcessConfig } from "./types.js";
 import {
@@ -28,7 +27,7 @@ export type AppExit = {
  */
 export type WorkerEvent =
 	| { type: "appStarted"; pid: number }
-	/** One whole line of the app's own text - no `[name]` prefix, colour or timestamp. */
+	/** One whole line of the app's own output, as the app wrote it, without its newline. */
 	| { type: "output"; stream: "stdout" | "stderr"; text: string }
 	| { type: "appExited"; exit: AppExit }
 	/** The worker process has closed. `reported: false` means it died without reporting how its
@@ -60,54 +59,40 @@ export type SpawnWorker = (
 
 // --- The real adapter: a forked worker.ts ---------------------------------------------------------
 
-/** Bounds the partial line carried between output chunks, so one enormous line can't grow it
- *  without bound. */
-const LINE_BUFFER_BYTES = 8192;
 /** How long a stop waits, once the worker has exited, for its last output and exit report to be
  *  read off its pipes and IPC channel. */
 export const OUTPUT_DRAIN_TIMEOUT_MS = 1000;
 
 const WORKER_PATH = siblingModulePath(import.meta.url, "worker");
 
-/** Splits a stream's chunks into whole lines of app text (see appLineText). */
-function appTextLines(
-	name: string,
-	onLine: (text: string) => void,
-): (chunk: Buffer) => void {
-	const decoder = new StringDecoder("utf8");
-	let pending = "";
-	return (chunk) => {
-		const lines = (pending + decoder.write(chunk)).split("\n");
-		pending = (lines.pop() as string).slice(-LINE_BUFFER_BYTES);
-		for (const line of lines) {
-			const text = appLineText(line, name);
-			if (text !== undefined) onLine(text);
-		}
-	};
-}
+/** One line for the process's log: the app's own output, or one of its worker's notices. */
+export type ChannelLine = {
+	stream: "stdout" | "stderr";
+	source: "app" | "braid";
+	text: string;
+};
 
 export type WorkerSpawnerOptions = {
 	config: ProcessConfig;
 	/** The directory the process's own `cwd` is resolved against. */
 	baseCwd: string;
-	timestamps?: boolean;
-	/** Every chunk of the worker's (already decorated) output, for the logs. */
-	emitOutput(stream: "stdout" | "stderr", chunk: Buffer): void;
+	/** Every line of the run, for the logs - in order within each stream, and all of them before
+	 *  the run's `appExited`. */
+	emitLine(line: ChannelLine): void;
 };
 
 /** A SpawnWorker that forks worker.ts for each app run of `config`. */
 export function createWorkerSpawner({
 	config,
 	baseCwd,
-	timestamps,
-	emitOutput,
+	emitLine,
 }: WorkerSpawnerOptions): SpawnWorker {
 	return (onEvent) => {
 		const child = fork(WORKER_PATH, [], {
 			cwd: config.cwd ? join(baseCwd, config.cwd) : baseCwd,
 			env: {
 				...childEnv(process.env, config.env),
-				...workerEnv(config, timestamps),
+				...workerEnv(config),
 			},
 			execArgv: sourceExecArgv(import.meta.url),
 			stdio: ["ignore", "pipe", "pipe", "ipc"],
@@ -119,24 +104,23 @@ export function createWorkerSpawner({
 			resolveClosed = resolve;
 		});
 
-		const stdoutLines = appTextLines(config.name, (text) =>
-			onEvent({ type: "output", stream: "stdout", text }),
-		);
-		const stderrLines = appTextLines(config.name, (text) =>
-			onEvent({ type: "output", stream: "stderr", text }),
-		);
-		child.stdout?.on("data", (chunk: Buffer) => {
-			emitOutput("stdout", chunk);
-			stdoutLines(chunk);
-		});
-		child.stderr?.on("data", (chunk: Buffer) => {
-			emitOutput("stderr", chunk);
-			stderrLines(chunk);
-		});
+		const appLines = (stream: "stdout" | "stderr") =>
+			lineSplitter((text) => {
+				emitLine({ stream, source: "app", text });
+				onEvent({ type: "output", stream, text });
+			});
+		const stdoutLines = appLines("stdout");
+		const stderrLines = appLines("stderr");
+		child.stdout?.on("data", (chunk: Buffer) => stdoutLines.write(chunk));
+		child.stderr?.on("data", (chunk: Buffer) => stderrLines.write(chunk));
 		child.on("message", (message: unknown) => {
 			const status = parseStatus(message);
 			// istanbul ignore if -- worker.ts, the only sender on this channel, sends nothing else.
 			if (!status) return;
+			if (status.type === "notice") {
+				emitLine({ stream: "stderr", source: "braid", text: status.text });
+				return;
+			}
 			if (status.type === "app") {
 				appPid = status.pid;
 				onEvent({ type: "appStarted", pid: status.pid });
@@ -158,6 +142,9 @@ export function createWorkerSpawner({
 		// 'close' only fires once the pipes and the IPC channel have both drained, so by then every
 		// output line and the exit report (if one was sent) have been seen.
 		child.once("close", (code, signal) => {
+			// The app's last line, if it ended without a newline.
+			stdoutLines.flush();
+			stderrLines.flush();
 			if (report) {
 				onEvent({ type: "appExited", exit: report });
 			} else if (appPid !== undefined) {

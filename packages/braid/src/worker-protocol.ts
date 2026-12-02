@@ -9,18 +9,10 @@ import type { ProcessConfig } from "./types.js";
 
 /** The process a worker runs, as JSON. */
 export const WORKER_CONFIG_ENV = "BRAID_CONFIG";
-/** "1" when the worker should timestamp each line it forwards. */
-export const WORKER_TIMESTAMPS_ENV = "BRAID_LOG_TIMESTAMPS";
 
 /** The env vars a worker fork is started with, on top of the daemon's own environment. */
-export function workerEnv(
-	config: ProcessConfig,
-	timestamps: boolean | undefined,
-): Record<string, string> {
-	return {
-		[WORKER_CONFIG_ENV]: JSON.stringify(config),
-		[WORKER_TIMESTAMPS_ENV]: timestamps ? "1" : "",
-	};
+export function workerEnv(config: ProcessConfig): Record<string, string> {
+	return { [WORKER_CONFIG_ENV]: JSON.stringify(config) };
 }
 
 /**
@@ -28,24 +20,25 @@ export function workerEnv(
  * from disk because a config file can be arbitrary JS/TS, not just data (see `daemon.ts`'s
  * `loadInput` for the same reasoning).
  */
-export function readWorkerSettings(env: NodeJS.ProcessEnv): {
-	config: ProcessConfig;
-	timestamps: boolean;
-} {
+export function readWorkerSettings(env: NodeJS.ProcessEnv): ProcessConfig {
 	const raw = env[WORKER_CONFIG_ENV];
 	if (!raw) {
 		throw new Error(`braid worker started without ${WORKER_CONFIG_ENV}`);
 	}
-	return {
-		config: JSON.parse(raw) as ProcessConfig,
-		timestamps: env[WORKER_TIMESTAMPS_ENV] === "1",
-	};
+	return JSON.parse(raw) as ProcessConfig;
 }
 
 // --- Worker -> daemon messages ---------------------------------------------------------------------
 
-/** What a worker reports about its app run, in this order: `app` at most once, then `exit` once. */
+/** What a worker reports about its app run: `app` at most once, then `exit` once, with any
+ *  `notice`s in between (or before `app`, when the app couldn't be spawned). */
 export type WorkerStatus =
+	| {
+			/** One of the worker's own messages about the run ("braid: ..."), for the process's
+			 *  log - kept out of the app's output so it can't be mistaken for it. */
+			type: "notice";
+			text: string;
+	  }
 	| {
 			/** The app has spawned. Its pid is also its process group id, since the worker spawns it
 			 *  detached - lets the daemon clean up an app whose worker died without getting the
