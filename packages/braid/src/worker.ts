@@ -172,10 +172,7 @@ export function runWorker(
 		void Promise.race([
 			new Promise<void>((resolve) => app.once("close", () => resolve())),
 			new Promise<void>((resolve) => {
-				// After a stall longer than the wait, timers run before the I/O poll that would read
-				// output already sitting in the pipes. setImmediate runs after that poll, so that
-				// output is still forwarded.
-				closeTimer = setTimeout(() => setImmediate(resolve), APP_CLOSE_WAIT_MS);
+				closeTimer = setTimeout(resolve, APP_CLOSE_WAIT_MS);
 			}),
 		]).then(() => {
 			clearTimeout(closeTimer);
