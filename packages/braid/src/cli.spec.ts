@@ -18,14 +18,13 @@ import {
 	configLoadHint,
 	DEFAULT_PIDFILE_PATH,
 	defaultConfigPath,
-	followLogs,
 	formatUptime,
 	isMainModule,
 	loadConfig,
 	parseArgs,
 	runCli,
 } from "./cli.js";
-import { stopFromPidfile } from "./manager.js";
+import { type DaemonClient, stopFromPidfile } from "./daemon-client.js";
 import { siblingModulePath, sourceExecArgv } from "./module-path.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -471,64 +470,6 @@ describe("applyNoWatch", () => {
 		applyNoWatch({ processes: [{ name: "solo", command: "node" }] });
 		expect(logSpy).not.toHaveBeenCalled();
 		logSpy.mockRestore();
-	});
-});
-
-describe("followLogs", () => {
-	const fakePidfile = {
-		managerPid: 1,
-		startedAt: new Date(0).toISOString(),
-		workers: [],
-		controlPort: 12345,
-		controlToken: "test-token",
-	};
-
-	afterEach(() => {
-		vi.unstubAllGlobals();
-		vi.restoreAllMocks();
-	});
-
-	it("reports a non-ok response instead of silently doing nothing", async () => {
-		vi.stubGlobal(
-			"fetch",
-			vi.fn(async () => ({
-				ok: false,
-				status: 401,
-				text: async () => "Unauthorized",
-			})),
-		);
-		const errorSpy = vi
-			.spyOn(console, "error")
-			.mockImplementation(() => undefined);
-
-		await followLogs(fakePidfile);
-
-		expect(errorSpy).toHaveBeenCalledWith(
-			expect.stringContaining("401 Unauthorized"),
-		);
-	});
-
-	it("returns quietly when the response has no body to stream at all", async () => {
-		vi.stubGlobal(
-			"fetch",
-			vi.fn(async () => ({ ok: true, status: 200, body: null })),
-		);
-		await expect(followLogs(fakePidfile)).resolves.toBeUndefined();
-	});
-
-	it("stays silent when the connection itself fails (the expected shutdown-teardown case)", async () => {
-		vi.stubGlobal(
-			"fetch",
-			vi.fn(async () => {
-				throw new TypeError("fetch failed");
-			}),
-		);
-		const errorSpy = vi
-			.spyOn(console, "error")
-			.mockImplementation(() => undefined);
-
-		await expect(followLogs(fakePidfile)).resolves.toBeUndefined();
-		expect(errorSpy).not.toHaveBeenCalled();
 	});
 });
 
@@ -1628,7 +1569,7 @@ describe("runCli", () => {
 			dummy.kill();
 		});
 
-		it("propagates a non-abort network failure instead of swallowing it", async () => {
+		it("reports a daemon it can't reach and exits 1, instead of silently reporting success", async () => {
 			const dummy = spawn(process.execPath, [
 				"-e",
 				"setInterval(() => {}, 1000)",
@@ -1661,15 +1602,21 @@ describe("runCli", () => {
 				}),
 			);
 
-			// Unlike stop/restart (which convert a fetch failure into a reported error result),
-			// `logs`'s own catch only special-cases an aborted `--follow` stream (see the SIGINT/
-			// SIGTERM tests below) - anything else propagates, rather than silently reporting success.
-			await expect(runCli(["logs", "solo"], tmpDir)).rejects.toThrow(
-				"fetch failed",
-			);
-
-			vi.unstubAllGlobals();
-			dummy.kill();
+			const errorSpy = vi
+				.spyOn(console, "error")
+				.mockImplementation(() => undefined);
+			try {
+				expect(await runCli(["logs", "solo"], tmpDir)).toBe(1);
+				expect(errorSpy).toHaveBeenCalledWith(
+					expect.stringContaining(
+						"couldn't reach the running daemon's control server (it may have crashed) - fetch failed",
+					),
+				);
+			} finally {
+				errorSpy.mockRestore();
+				vi.unstubAllGlobals();
+				dummy.kill();
+			}
 		});
 
 		it.each([
@@ -1693,4 +1640,178 @@ describe("runCli", () => {
 			writeSpy.mockRestore();
 		}, 10000);
 	});
+});
+
+// The commands' own output, with a stand-in for the daemon client - what the daemon says is
+// daemon-client.spec.ts's business.
+describe("runCli, with a stand-in daemon client", () => {
+	let tmpDir: string;
+	let logged: string[];
+	let errors: string[];
+
+	beforeEach(() => {
+		tmpDir = mkdtempSync(join(tmpdir(), "braid-cli-fake-"));
+		logged = [];
+		errors = [];
+		vi.spyOn(console, "log").mockImplementation((line) => {
+			logged.push(String(line));
+		});
+		vi.spyOn(console, "error").mockImplementation((line) => {
+			errors.push(String(line));
+		});
+	});
+
+	afterEach(() => {
+		vi.restoreAllMocks();
+		rmSync(tmpDir, { recursive: true, force: true });
+	});
+
+	function client(overrides: Partial<DaemonClient> = {}) {
+		const calls: unknown[][] = [];
+		const fake: DaemonClient = {
+			running: true,
+			status: async () => [],
+			act: async (...args) => {
+				calls.push(["act", ...args]);
+				return { ok: true, message: "ok" };
+			},
+			streamLogs: async (...args) => {
+				calls.push(["streamLogs", args[0]]);
+				return { ok: true };
+			},
+			stop: async () => [],
+			...overrides,
+		};
+		return { connect: () => fake, calls };
+	}
+
+	it("prints one line per process for status: running, stopped and never started", async () => {
+		const { connect } = client({
+			status: async () => [
+				{
+					name: "api",
+					pid: 10,
+					appPid: 11,
+					alive: true,
+					startedAt: new Date().toISOString(),
+					cpu: 2.5,
+					memory: 3 * 1024 * 1024,
+					restartCount: 1,
+				},
+				{ name: "worker", pid: 20, alive: false },
+				{ name: "cron", pid: undefined, alive: false },
+			],
+		});
+		expect(await runCli(["status"], tmpDir, { connect })).toBe(0);
+		expect(logged).toEqual([
+			"● api  pid 11  running  cpu 2.5%  mem 3.0 MB  restarts 1  up 0s",
+			"○ worker  pid 20  stopped",
+			"○ cron  not started",
+		]);
+	});
+
+	it("prints status as JSON with --json, and says when nothing is running", async () => {
+		const rows = [{ name: "api", pid: 10, alive: true }];
+		expect(
+			await runCli(["status", "--json"], tmpDir, {
+				connect: client({ status: async () => rows }).connect,
+			}),
+		).toBe(0);
+		expect(JSON.parse(logged[0])).toEqual(rows);
+
+		await runCli(["status"], tmpDir, { connect: client().connect });
+		expect(logged.at(-1)).toBe("Nothing running.");
+	});
+
+	it.each([
+		["start", "Started: api"],
+		["stop", "Stopped: api"],
+		["restart", "Restarted: api"],
+	])("reports %s <name> going through", async (action, line) => {
+		const { connect, calls } = client();
+		expect(await runCli([action, "api"], tmpDir, { connect })).toBe(0);
+		expect(calls).toEqual([["act", action, "api"]]);
+		expect(logged).toEqual([line]);
+	});
+
+	it("passes on the daemon's own reason, and exits 1, when an action fails", async () => {
+		const { connect } = client({
+			act: async () => ({ ok: false, message: "unknown process" }),
+		});
+		expect(await runCli(["restart", "nope"], tmpDir, { connect })).toBe(1);
+		expect(logged).toEqual([expect.stringContaining("unknown process")]);
+	});
+
+	it("says nothing is running for a per-process action, or logs, with no run", async () => {
+		const { connect, calls } = client({ running: false });
+		for (const argv of [
+			["start", "api"],
+			["stop", "api"],
+			["restart", "api"],
+			["logs"],
+		]) {
+			expect(await runCli(argv, tmpDir, { connect })).toBe(0);
+		}
+		expect(logged).toEqual(Array(4).fill("Nothing running."));
+		expect(calls).toEqual([]);
+	});
+
+	it("says it's stopping, then which processes it stopped", async () => {
+		const { connect } = client({ stop: async () => ["api", "web"] });
+		expect(await runCli(["stop"], tmpDir, { connect })).toBe(0);
+		expect(logged).toEqual(["Stopping...", "Stopped: api, web"]);
+	});
+
+	it("asks for the logs requested, and reports a refusal with exit 1", async () => {
+		const { connect, calls } = client();
+		expect(
+			await runCli(
+				["logs", "api", "--follow", "--lines", "5", "--json"],
+				tmpDir,
+				{
+					connect,
+				},
+			),
+		).toBe(0);
+		expect(calls).toEqual([
+			["streamLogs", { name: "api", follow: true, lines: 5, json: true }],
+		]);
+
+		const refusing = client({
+			streamLogs: async () => ({
+				ok: false,
+				reason: "refused",
+				message: "404 Unknown process",
+			}),
+		});
+		expect(await runCli(["logs", "nope"], tmpDir, refusing)).toBe(1);
+		expect(errors).toEqual([expect.stringContaining("404 Unknown process")]);
+	});
+
+	it("reports a refused follow in the foreground, but stays quiet when the daemon has just gone", async () => {
+		writeFileSync(
+			join(tmpDir, "braid.config.ts"),
+			`export default [{ name: "once", command: "node", args: ["-e", "0"] }];\n`,
+		);
+		const refusing = client({
+			streamLogs: async () => ({
+				ok: false,
+				reason: "refused",
+				message: "401 Unauthorized",
+			}),
+		});
+		expect(await runCli(["start", "--foreground"], tmpDir, refusing)).toBe(0);
+		expect(errors).toEqual([expect.stringContaining("logs: 401 Unauthorized")]);
+
+		errors = [];
+		const gone = client({
+			streamLogs: async () => ({
+				ok: false,
+				reason: "unreachable",
+				message: "couldn't reach",
+			}),
+		});
+		expect(await runCli(["start", "--foreground"], tmpDir, gone)).toBe(0);
+		expect(errors).toEqual([]);
+	}, 15000);
 });

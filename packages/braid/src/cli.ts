@@ -9,14 +9,13 @@ import {
 } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { installFatalHandlers } from "./fatal-handlers.js";
 import {
-	findRunningPidfile,
-	runManager,
-	shutdownBudgetMs,
-	statusFromPidfile,
-	stopFromPidfile,
-} from "./manager.js";
+	connectDaemon,
+	type DaemonClient,
+	type LiveProcessStatus,
+} from "./daemon-client.js";
+import { installFatalHandlers } from "./fatal-handlers.js";
+import { runManager, shutdownBudgetMs } from "./manager.js";
 import { siblingModulePath, sourceExecArgv } from "./module-path.js";
 import { braidTag } from "./prefix.js";
 import { runDir } from "./run-dir.js";
@@ -25,7 +24,6 @@ import type {
 	DaemonHandshakeMessage,
 	DaemonInput,
 	DaemonInputMessage,
-	Pidfile,
 	ProcessConfig,
 } from "./types.js";
 
@@ -122,34 +120,6 @@ export function parseArgs(argv: string[], cwd: string): ParsedArgs {
 		noWatch,
 		json,
 	};
-}
-
-/** Builds an `/api/...` URL against a running daemon's own control server. */
-function controlUrl(
-	pidfile: Pidfile,
-	path: string,
-	params?: Record<string, string>,
-): URL {
-	const url = new URL(`http://127.0.0.1:${pidfile.controlPort}${path}`);
-	for (const [key, value] of Object.entries(params ?? {})) {
-		url.searchParams.set(key, value);
-	}
-	return url;
-}
-
-/** fetch() against the control server, with its bearer token attached. */
-function controlFetch(
-	pidfile: Pidfile,
-	url: URL,
-	init?: RequestInit,
-): Promise<Response> {
-	return fetch(url, {
-		...init,
-		headers: {
-			...init?.headers,
-			Authorization: `Bearer ${pidfile.controlToken}`,
-		},
-	});
 }
 
 const CONFIG_SHAPE_ERROR = (configPath: string): string =>
@@ -471,50 +441,6 @@ async function stopUnconfirmedDaemon(child: ChildProcess): Promise<void> {
 	clearTimeout(timer);
 }
 
-/** Streams a running manager's combined process output straight to this terminal until it shuts down. */
-export async function followLogs(pidfile: Pidfile): Promise<void> {
-	const url = controlUrl(pidfile, "/api/logs", { follow: "true" });
-	let response: Response;
-	try {
-		response = await controlFetch(pidfile, url);
-	} catch {
-		// Couldn't even connect - the control server tearing down mid-shutdown looks the same as a
-		// real connection failure here, so this stays silent like the streaming errors below do.
-		return;
-	}
-	if (!response.ok) {
-		console.error(
-			`${braidTag()} logs: ${response.status} ${await response.text()}`,
-		);
-		return;
-	}
-	if (!response.body) return;
-	try {
-		for await (const chunk of response.body) {
-			process.stdout.write(chunk);
-		}
-	} catch {
-		// The control server tears down mid-stream on shutdown - nothing left to report.
-	}
-}
-
-/** Matches what `PluginContext.getProcesses()` (and so `GET /api/status`) returns per process. */
-type LiveProcessStatus = {
-	name: string;
-	pid: number | undefined;
-	/** The app's own pid (not braid's wrapper) - only a live daemon knows it. */
-	appPid?: number;
-	alive: boolean;
-	/** Absent for a configured process that has never been started (`autoStart: false`). */
-	startedAt?: string;
-	cpu?: number;
-	memory?: number;
-	/** Absent when falling back to the plain pidfile (no live daemon to ask) - only known in-memory. */
-	restartCount?: number;
-	/** This process's own `ProcessConfig.url`, if it set one. Purely informational. */
-	url?: string;
-};
-
 function formatBytes(bytes: number): string {
 	return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 }
@@ -566,58 +492,6 @@ function printStartupSummary(
 }
 
 /**
- * Fetches live cpu/memory-enriched status straight from the running daemon's own `/api/status`
- * (the same route the dashboard polls). Returns `undefined` on any failure - network error,
- * non-200 (including a stale-token 401, collapsed into the same fallback here: a much tighter
- * race for a short-lived CLI process re-reading the pidfile fresh each invocation than the
- * browser's stale-long-session case, so distinct messaging isn't worth building for this path) -
- * so the caller can fall back to today's pidfile-only status with no cpu/memory.
- */
-async function fetchLiveStatus(
-	pidfile: Pidfile,
-): Promise<LiveProcessStatus[] | undefined> {
-	try {
-		const response = await controlFetch(
-			pidfile,
-			controlUrl(pidfile, "/api/status"),
-		);
-		if (!response.ok) return undefined;
-		return (await response.json()) as LiveProcessStatus[];
-	} catch {
-		return undefined;
-	}
-}
-
-/**
- * Calls the running daemon's per-process stop/restart route for `name`. Unlike bare `stop`
- * (which falls back to killing PIDs straight from the pidfile), there's no fallback here - a
- * per-name operation needs the manager's own in-process state (dependents, in-flight guards),
- * not just a PID to signal - so an unreachable daemon is reported as a clear failure instead.
- */
-async function postProcessAction(
-	pidfile: Pidfile,
-	action: "stop" | "restart" | "start",
-	name: string,
-): Promise<{ ok: boolean; message: string }> {
-	const url = controlUrl(pidfile, `/api/processes/${action}`, { name });
-	try {
-		const response = await controlFetch(pidfile, url, { method: "POST" });
-		const text = (await response.text()).trim();
-		return {
-			ok: response.ok,
-			message: text || `HTTP ${response.status}`,
-		};
-	} catch (error) {
-		return {
-			ok: false,
-			message: `couldn't reach the running daemon's control server (it may have crashed) - ${
-				error instanceof Error ? error.message : String(error)
-			}`,
-		};
-	}
-}
-
-/**
  * Runs every configured process attached to this terminal instead of forking a background daemon.
  * Ctrl-C is handled by runManager's own SIGINT listener, which stops every process before this
  * resolves.
@@ -627,6 +501,7 @@ async function runForeground(
 	configPath: string,
 	pidfilePath: string,
 	cwd: string,
+	connect: Connect,
 ): Promise<number> {
 	let following: Promise<void> | undefined;
 	const controller = new AbortController();
@@ -643,18 +518,33 @@ async function runForeground(
 		onReady: (workers) => {
 			printStartupSummary(process.pid, workers);
 			console.log(`${braidTag()} running in foreground. Press Ctrl-C to stop.`);
-			const running = findRunningPidfile(pidfilePath);
-			// istanbul ignore else -- `running` is only ever falsy here if something outside braid
+			const client = connect(pidfilePath);
+			// istanbul ignore else -- only ever not running here if something outside braid
 			// deletes/corrupts the pidfile in the zero-yield-point window between manager.ts's own
 			// rewritePidfile() (immediately before onReady fires) and this callback running - not a
 			// reachable case to simulate from a test without literally racing the filesystem.
-			if (running) following = followLogs(running);
+			if (client.running) following = followAll(client);
 		},
 		signal: controller.signal,
 	}).finally(removeFatalHandlers);
 	await following;
 	return exitCode;
 }
+
+/** Streams every process's output to this terminal until the daemon stops. Only a refusal is
+ *  worth reporting: the control server going away is just the shutdown it's waiting for. */
+async function followAll(client: DaemonClient): Promise<void> {
+	const result = await client.streamLogs(
+		{ follow: true },
+		{ onChunk: (chunk) => process.stdout.write(chunk) },
+	);
+	if (!result.ok && result.reason === "refused") {
+		console.error(`${braidTag()} logs: ${result.message}`);
+	}
+}
+
+/** Builds the client for a pidfile - `connectDaemon`, or a stand-in in tests. */
+type Connect = (pidfilePath: string) => DaemonClient;
 
 type StartCommandArgs = {
 	processName: string | undefined;
@@ -663,6 +553,7 @@ type StartCommandArgs = {
 	noWatch: boolean;
 	foreground: boolean | undefined;
 	cwd: string;
+	connect: Connect;
 };
 
 /**
@@ -678,18 +569,15 @@ async function runStartCommand({
 	noWatch,
 	foreground,
 	cwd,
+	connect,
 }: StartCommandArgs): Promise<number> {
 	if (processName) {
-		const running = findRunningPidfile(pidfilePath);
-		if (!running) {
+		const client = connect(pidfilePath);
+		if (!client.running) {
 			console.log("Nothing running.");
 			return 0;
 		}
-		const { ok, message } = await postProcessAction(
-			running,
-			"start",
-			processName,
-		);
+		const { ok, message } = await client.act("start", processName);
 		console.log(ok ? `Started: ${processName}` : `${braidTag()} ${message}`);
 		return ok ? 0 : 1;
 	}
@@ -712,28 +600,16 @@ async function runStartCommand({
 	const config = noWatch ? applyNoWatch(loadedConfig) : loadedConfig;
 	const runInForeground = foreground ?? config.foreground ?? false;
 	if (runInForeground) {
-		return runForeground(config, configPath, pidfilePath, cwd);
+		return runForeground(config, configPath, pidfilePath, cwd, connect);
 	}
 	const outcome = await startDaemon(config, configPath, pidfilePath, cwd);
 	if (!outcome.ok) {
 		console.error(`${braidTag()} ${outcome.message}`);
 		return 1;
 	}
-	const running = findRunningPidfile(pidfilePath);
-	// istanbul ignore next -- the control server has already completed a "ready" handshake by this
-	// point (controlServerReady fires well before it), so `running` coming back undefined, or the
-	// live fetch itself failing, would mean the daemon crashed in the handful of ms since - not
-	// reachable from a test without literally racing that window. Falls back to the pidfile's own
-	// name/pid/alive (no url: that only comes from live config the pidfile doesn't carry) rather
-	// than failing `start` itself over a display line.
-	const rows: StartupSummaryRow[] =
-		(running && (await fetchLiveStatus(running))) ||
-		statusFromPidfile(pidfilePath).map(({ name, pid, alive }) => ({
-			name,
-			pid,
-			alive,
-		}));
-	printStartupSummary(outcome.pid, rows);
+	// The daemon has just confirmed it's up, so this is its own live status; should it have crashed
+	// in the moments since, the pidfile's names, pids and liveness stand in.
+	printStartupSummary(outcome.pid, await connect(pidfilePath).status());
 	for (const line of outcome.logLines) console.log(line);
 	return 0;
 }
@@ -744,6 +620,7 @@ type LogsCommandArgs = {
 	follow: boolean;
 	lines: number | undefined;
 	json: boolean;
+	connect: Connect;
 };
 
 /** Handles `braid logs [name]`, streaming a running daemon's `/api/logs` straight to this terminal. */
@@ -753,43 +630,31 @@ async function runLogsCommand({
 	follow,
 	lines,
 	json,
+	connect,
 }: LogsCommandArgs): Promise<number> {
-	const running = findRunningPidfile(pidfilePath);
-	if (!running) {
+	const client = connect(pidfilePath);
+	if (!client.running) {
 		console.log("Nothing running.");
 		return 0;
 	}
-	const url = controlUrl(running, "/api/logs", {
-		...(processName ? { name: processName } : {}),
-		...(follow ? { follow: "true" } : {}),
-		...(lines !== undefined ? { lines: String(lines) } : {}),
-		...(json ? { json: "true" } : {}),
-	});
-
 	// Handle both: Ctrl-C sends SIGINT, but pnpm re-sends interruption as SIGTERM.
 	const controller = new AbortController();
 	const onSignal = () => controller.abort();
 	process.on("SIGINT", onSignal);
 	process.on("SIGTERM", onSignal);
 	try {
-		const response = await controlFetch(running, url, {
-			signal: controller.signal,
-		});
-		if (!response.ok) {
-			console.error(
-				`${braidTag()} ${response.status} ${await response.text()}`,
-			);
+		const result = await client.streamLogs(
+			{ name: processName, follow, lines, json },
+			{
+				signal: controller.signal,
+				onChunk: (chunk) => process.stdout.write(chunk),
+			},
+		);
+		if (!result.ok) {
+			console.error(`${braidTag()} ${result.message}`);
 			return 1;
 		}
-		if (response.body) {
-			for await (const chunk of response.body) {
-				process.stdout.write(chunk);
-			}
-		}
 		return 0;
-	} catch (error) {
-		if (error instanceof Error && error.name === "AbortError") return 0;
-		throw error;
 	} finally {
 		process.off("SIGINT", onSignal);
 		process.off("SIGTERM", onSignal);
@@ -799,31 +664,29 @@ async function runLogsCommand({
 type StopCommandArgs = {
 	pidfilePath: string;
 	processName: string | undefined;
+	connect: Connect;
 };
 
 /** Handles `braid stop [name]`. */
 async function runStopCommand({
 	pidfilePath,
 	processName,
+	connect,
 }: StopCommandArgs): Promise<number> {
+	const client = connect(pidfilePath);
 	if (processName) {
-		const running = findRunningPidfile(pidfilePath);
-		if (!running) {
+		if (!client.running) {
 			console.log("Nothing running.");
 			return 0;
 		}
-		const { ok, message } = await postProcessAction(
-			running,
-			"stop",
-			processName,
-		);
+		const { ok, message } = await client.act("stop", processName);
 		console.log(ok ? `Stopped: ${processName}` : `${braidTag()} ${message}`);
 		return ok ? 0 : 1;
 	}
-	// stopFromPidfile waits until everything has actually stopped (up to the stack's own stop
-	// budget), so say so up front rather than sitting silent.
-	if (findRunningPidfile(pidfilePath)) console.log("Stopping...");
-	const stopped = await stopFromPidfile(pidfilePath);
+	// stop() waits until everything has actually stopped (up to the stack's own stop budget), so
+	// say so up front rather than sitting silent.
+	if (client.running) console.log("Stopping...");
+	const stopped = await client.stop();
 	console.log(
 		stopped.length > 0 ? `Stopped: ${stopped.join(", ")}` : "Nothing running.",
 	);
@@ -833,6 +696,7 @@ async function runStopCommand({
 type RestartCommandArgs = {
 	pidfilePath: string;
 	processName: string | undefined;
+	connect: Connect;
 };
 
 /** Handles `braid restart <name>`. Unlike `start`/`stop`, the name is required - there's no
@@ -840,40 +704,30 @@ type RestartCommandArgs = {
 async function runRestartCommand({
 	pidfilePath,
 	processName,
+	connect,
 }: RestartCommandArgs): Promise<number> {
 	if (!processName) {
 		console.error("Usage: braid restart <name> [--config <path>]");
 		return 1;
 	}
-	const running = findRunningPidfile(pidfilePath);
-	if (!running) {
+	const client = connect(pidfilePath);
+	if (!client.running) {
 		console.log("Nothing running.");
 		return 0;
 	}
-	const { ok, message } = await postProcessAction(
-		running,
-		"restart",
-		processName,
-	);
+	const { ok, message } = await client.act("restart", processName);
 	console.log(ok ? `Restarted: ${processName}` : `${braidTag()} ${message}`);
 	return ok ? 0 : 1;
 }
 
-/**
- * Handles `braid status`. Not gated on `findRunningPidfile` the way stop/restart are: that returns
- * undefined for a stale-but-present pidfile (every pid dead) too, and today's "show stopped
- * workers" behavior below depends on `statusFromPidfile`'s own result length deciding "Nothing
- * running.", not a separate liveness check - gating the whole command on it would regress that
- * case. `findRunningPidfile` is only used here to decide whether it's worth trying to reach a
- * daemon at all.
- */
+/** Handles `braid status`: the daemon's own view when it answers, otherwise the pidfile's - which
+ *  still lists a stale run's processes, as stopped. */
 async function runStatusCommand(
 	pidfilePath: string,
 	json: boolean,
+	connect: Connect,
 ): Promise<number> {
-	const running = findRunningPidfile(pidfilePath);
-	const live = running ? await fetchLiveStatus(running) : undefined;
-	const statuses: LiveProcessStatus[] = live ?? statusFromPidfile(pidfilePath);
+	const statuses: LiveProcessStatus[] = await connect(pidfilePath).status();
 	if (json) {
 		console.log(JSON.stringify(statuses));
 		return 0;
@@ -916,7 +770,11 @@ function printUsage(): void {
 	);
 }
 
-export async function runCli(argv: string[], cwd: string): Promise<number> {
+export async function runCli(
+	argv: string[],
+	cwd: string,
+	{ connect = connectDaemon }: { connect?: Connect } = {},
+): Promise<number> {
 	const {
 		command,
 		configPath,
@@ -938,15 +796,23 @@ export async function runCli(argv: string[], cwd: string): Promise<number> {
 				noWatch,
 				foreground,
 				cwd,
+				connect,
 			});
 		case "logs":
-			return runLogsCommand({ pidfilePath, processName, follow, lines, json });
+			return runLogsCommand({
+				pidfilePath,
+				processName,
+				follow,
+				lines,
+				json,
+				connect,
+			});
 		case "stop":
-			return runStopCommand({ pidfilePath, processName });
+			return runStopCommand({ pidfilePath, processName, connect });
 		case "restart":
-			return runRestartCommand({ pidfilePath, processName });
+			return runRestartCommand({ pidfilePath, processName, connect });
 		case "status":
-			return runStatusCommand(pidfilePath, json);
+			return runStatusCommand(pidfilePath, json, connect);
 		default:
 			printUsage();
 			return 1;

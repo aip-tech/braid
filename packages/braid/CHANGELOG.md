@@ -76,6 +76,11 @@ them, and several races between them are gone.
   changes.
 - The logger rotates a process's log on every restart, not only on
   watch-triggered ones.
+- `braid start`, `stop` and `restart` for one process give up after 60
+  seconds if the daemon doesn't answer, saying so, instead of waiting
+  forever on a daemon that has hung.
+- `braid logs` reports a daemon it can't reach and exits 1, instead of
+  failing with a stack trace.
 - An app line starting with `braid: ` is now treated as the app's own
   output, so it can match `readyPattern`. braid's own messages no
   longer travel in the app's output stream.

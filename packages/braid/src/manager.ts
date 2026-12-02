@@ -22,7 +22,7 @@ import {
 import { braidTag, renderLine } from "./prefix.js";
 import { currentStartId, isAlive } from "./process-identity.js";
 import { createTreeSampler, type TreeStats } from "./process-stats.js";
-import { runDir } from "./run-dir.js";
+import { findRunningPidfile, runDir } from "./run-dir.js";
 import {
 	createSlot,
 	type Slot,
@@ -31,10 +31,8 @@ import {
 	type SlotSnapshot,
 	type SlotState,
 } from "./slot.js";
-import { killPid } from "./stop-child.js";
 import type {
 	BraidConfig,
-	Pidfile,
 	PidfileWorker,
 	PluginConfigEntry,
 	ProcessActionResult,
@@ -95,141 +93,6 @@ export function shutdownBudgetMs(configs: ProcessConfig[]): number {
 		...configs.map((config) => workerStopTimeoutMs(config)),
 	);
 	return SHUTDOWN_EVENT_TIMEOUT_MS + slowestStop + 2000;
-}
-
-function delay(ms: number): Promise<void> {
-	return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-/** Returns the pidfile's contents, but only if at least one process in it is still the very one
- *  recorded - a pid since reused by something unrelated doesn't count (see process-identity.ts). */
-export function findRunningPidfile(pidfilePath: string): Pidfile | undefined {
-	const state = runDir(pidfilePath).inspect();
-	return state.kind === "running" ? state.pidfile : undefined;
-}
-
-// How long stopFromPidfile gives a manager to accept POST /api/shutdown before signalling it.
-const SHUTDOWN_REQUEST_TIMEOUT_MS = 2000;
-// How long stopFromPidfile waits for an orderly stop when the pidfile doesn't say (braid <0.10).
-const DEFAULT_STOP_DEADLINE_MS = 15_000;
-const STOP_POLL_INTERVAL_MS = 50;
-
-/** Asks a running manager to shut itself down; true if it accepted. */
-async function requestShutdown(pidfile: Pidfile): Promise<boolean> {
-	try {
-		const response = await fetch(
-			`http://127.0.0.1:${pidfile.controlPort}/api/shutdown`,
-			{
-				method: "POST",
-				headers: { Authorization: `Bearer ${pidfile.controlToken}` },
-				signal: AbortSignal.timeout(SHUTDOWN_REQUEST_TIMEOUT_MS),
-			},
-		);
-		await response.body?.cancel();
-		// A braid <0.10 daemon has no such route (404) - treated like any other refusal.
-		return response.ok;
-	} catch {
-		return false;
-	}
-}
-
-/** Polls `done` until it holds or `deadline` (epoch ms) passes; resolves whether it held. */
-async function waitUntil(
-	done: () => boolean,
-	deadline: number,
-): Promise<boolean> {
-	while (!done()) {
-		if (Date.now() >= deadline) return false;
-		await delay(STOP_POLL_INTERVAL_MS);
-	}
-	return true;
-}
-
-/**
- * Stops everything a pidfile records, and resolves only once it's actually stopped. Returns the
- * names of the processes that were running.
- *
- * A live manager is asked to shut down (POST /api/shutdown, or SIGTERM if that's refused), so it
- * stops its own processes in order, and removes its own pidfile; this then waits for it to finish,
- * for up to the stop budget the pidfile records. Only past that deadline - or if the manager is
- * already gone, leaving workers behind - are processes killed directly, and then only ones still
- * verifiably the processes recorded, never whatever now holds a reused pid. Called from inside
- * the manager's own process (an in-process `runManager`, as in tests), it waits for the workers
- * and the pidfile instead of for its own pid.
- *
- * The pidfile is removed at the end only if it still belongs to the run that was stopped - a new
- * `braid start` may already have written its own.
- */
-export async function stopFromPidfile(pidfilePath: string): Promise<string[]> {
-	const dir = runDir(pidfilePath);
-	const state = dir.inspect();
-	if (state.kind !== "running" && state.kind !== "stale") return [];
-	const { pidfile } = state;
-	const live = state.kind === "running" ? state.live : new Set<number>();
-	const liveWorkers = pidfile.workers.filter((worker) => live.has(worker.pid));
-	const inProcess = pidfile.managerPid === process.pid;
-	const managerLive = inProcess || live.has(pidfile.managerPid);
-	const deadline =
-		Date.now() + (pidfile.shutdownTimeoutMs ?? DEFAULT_STOP_DEADLINE_MS);
-	const workersGone = () => liveWorkers.every((worker) => !isAlive(worker.pid));
-
-	let stoppedInOrder = false;
-	let accepted = false;
-	if (managerLive) {
-		accepted = await requestShutdown(pidfile);
-		if (inProcess) {
-			stoppedInOrder =
-				accepted &&
-				(await waitUntil(
-					() => workersGone() && !dir.isCurrent(pidfile),
-					deadline,
-				));
-		} else {
-			if (!accepted) {
-				try {
-					process.kill(pidfile.managerPid, "SIGTERM");
-				} catch {
-					// exited in the meantime
-				}
-			}
-			stoppedInOrder = await waitUntil(
-				() => !isAlive(pidfile.managerPid),
-				deadline,
-			);
-		}
-	}
-
-	if (!stoppedInOrder) {
-		// Nobody left to stop the workers in order (no manager, or an in-process one that couldn't
-		// be asked): SIGTERM them directly first, as the manager would have.
-		if (!managerLive || (inProcess && !accepted)) {
-			await Promise.all(liveWorkers.map((worker) => killPid(worker.pid)));
-			await waitUntil(workersGone, deadline);
-		}
-		// Whatever is still running past the deadline is SIGKILLed.
-		await Promise.all(
-			liveWorkers
-				.filter((worker) => isAlive(worker.pid))
-				.map((worker) => killPid(worker.pid, "SIGKILL")),
-		);
-		if (!inProcess && managerLive && isAlive(pidfile.managerPid)) {
-			await killPid(pidfile.managerPid, "SIGKILL");
-		}
-	}
-	dir.discard(pidfile);
-	return liveWorkers.map((worker) => worker.name);
-}
-
-export function statusFromPidfile(
-	pidfilePath: string,
-): Array<PidfileWorker & { alive: boolean }> {
-	const state = runDir(pidfilePath).inspect();
-	if (state.kind !== "running" && state.kind !== "stale") return [];
-	const live = state.kind === "running" ? state.live : new Set<number>();
-	return state.pidfile.workers.map((worker) => ({
-		...worker,
-		alive: live.has(worker.pid),
-	}));
 }
 
 /** Builds a name -> [configs that depend on it] map from every config's `dependsOn.processes`. */

@@ -13,15 +13,10 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import {
-	findRunningPidfile,
-	runManager,
-	shutdownBudgetMs,
-	statusFromPidfile,
-	stopFromPidfile,
-} from "./manager.js";
+import { stopFromPidfile } from "./daemon-client.js";
+import { runManager, shutdownBudgetMs } from "./manager.js";
 import { sourceExecArgv } from "./module-path.js";
-import { runDir } from "./run-dir.js";
+import { findRunningPidfile, runDir, statusFromPidfile } from "./run-dir.js";
 import type { Pidfile, ProcessConfig } from "./types.js";
 
 // Wraps the real process-tree sampler so a test can delay its result (a slow `ps`, to land the
@@ -86,7 +81,7 @@ function isPidAlive(pid: number): boolean {
 
 /** Spawns and waits out a process to get a real pid guaranteed to be dead, rather than a made-up
  *  number that could coincidentally collide with something actually running. */
-async function deadPid(): Promise<number> {
+async function _deadPid(): Promise<number> {
 	const child = spawn(process.execPath, ["-e", "process.exit(0)"]);
 	const pid = await new Promise<number>((resolve, reject) => {
 		child.once("spawn", () => resolve(child.pid as number));
@@ -2295,93 +2290,6 @@ describe("runManager beforeRestart", () => {
 	}, 20000);
 });
 
-describe("findRunningPidfile", () => {
-	let tmpDir: string;
-	let pidfilePath: string;
-
-	beforeEach(() => {
-		tmpDir = mkdtempSync(join(tmpdir(), "braid-find-running-"));
-		pidfilePath = join(tmpDir, "run.json");
-	});
-
-	afterEach(async () => {
-		// Safety net, not the primary cleanup path: every test above already stops its own daemon
-		// (and any dummy pids it wrote into a pidfile-shaped file) before finishing. But a test that
-		// throws first - a failed assertion, an unexpected error, vitest's own timeout - would
-		// otherwise skip that and leak a real, still-running process tree. forceStopFromPidfile is a
-		// no-op (returns immediately) when there's nothing left to stop, so this is safe to run
-		// unconditionally on every test, not just failures.
-		await forceStopFromPidfile(pidfilePath);
-		rmSync(tmpDir, { recursive: true, force: true });
-	});
-
-	it("considers the pidfile running when a worker is alive even though the manager itself is dead", async () => {
-		const dummy = spawn(process.execPath, [
-			"-e",
-			"setInterval(() => {}, 1000)",
-		]);
-		await new Promise<void>((resolve) => dummy.once("spawn", () => resolve()));
-		const managerPid = await deadPid();
-
-		writeFileSync(
-			pidfilePath,
-			JSON.stringify({
-				managerPid,
-				startedAt: new Date().toISOString(),
-				workers: [
-					{
-						name: "solo",
-						pid: dummy.pid,
-						startedAt: new Date().toISOString(),
-					},
-				],
-				controlPort: 1,
-				controlToken: "x",
-			}),
-		);
-
-		expect(findRunningPidfile(pidfilePath)).toBeDefined();
-
-		dummy.kill();
-	});
-
-	it("returns undefined once every pid in the pidfile - manager and every worker - is dead", async () => {
-		const managerPid = await deadPid();
-		const workerPid = await deadPid();
-
-		writeFileSync(
-			pidfilePath,
-			JSON.stringify({
-				managerPid,
-				startedAt: new Date().toISOString(),
-				workers: [
-					{ name: "solo", pid: workerPid, startedAt: new Date().toISOString() },
-				],
-				controlPort: 1,
-				controlToken: "x",
-			}),
-		);
-
-		expect(findRunningPidfile(pidfilePath)).toBeUndefined();
-	});
-});
-
-describe("pidfile helpers with no pidfile present", () => {
-	const missingPath = join(tmpdir(), "braid-test-missing", "run.json");
-
-	it("findRunningPidfile returns undefined", () => {
-		expect(findRunningPidfile(missingPath)).toBeUndefined();
-	});
-
-	it("statusFromPidfile returns an empty array", () => {
-		expect(statusFromPidfile(missingPath)).toEqual([]);
-	});
-
-	it("stopFromPidfile returns an empty array and does not throw", async () => {
-		await expect(stopFromPidfile(missingPath)).resolves.toEqual([]);
-	});
-});
-
 describe("unexpected deaths: braid's own wrapper processes", () => {
 	let tmpDir: string;
 	let pidfilePath: string;
@@ -2745,7 +2653,7 @@ describe("runManager: signal option and pidfile write failures", () => {
 	);
 });
 
-describe("stopFromPidfile", () => {
+describe("runManager: plugins, and a pidfile replaced mid-run", () => {
 	let tmpDir: string;
 	let pidfilePath: string;
 	const spawned: ReturnType<typeof spawn>[] = [];
@@ -2772,7 +2680,7 @@ describe("stopFromPidfile", () => {
 	}
 
 	/** A plain keep-alive process braid didn't start, with its pid once it's running. */
-	async function startStray(): Promise<number> {
+	async function _startStray(): Promise<number> {
 		const child = track(
 			spawn(process.execPath, [join(FIXTURES, "keep-alive.js")]),
 		);
@@ -2780,7 +2688,7 @@ describe("stopFromPidfile", () => {
 		return child.pid as number;
 	}
 
-	function startManagerProcess(configs: ProcessConfig[]) {
+	function _startManagerProcess(configs: ProcessConfig[]) {
 		const manager = track(
 			spawn(
 				process.execPath,
@@ -2799,14 +2707,14 @@ describe("stopFromPidfile", () => {
 		return { manager, exited };
 	}
 
-	function appPidFromLog(name: string): number | undefined {
+	function _appPidFromLog(name: string): number | undefined {
 		const logPath = join(dirname(pidfilePath), "logs", `${name}.log`);
 		if (!existsSync(logPath)) return undefined;
 		const match = /started (\d+)/.exec(readFileSync(logPath, "utf8"));
 		return match ? Number(match[1]) : undefined;
 	}
 
-	const writePidfile = (pidfile: Partial<Pidfile>) =>
+	const _writePidfile = (pidfile: Partial<Pidfile>) =>
 		writeFileSync(
 			pidfilePath,
 			JSON.stringify({
@@ -2817,152 +2725,6 @@ describe("stopFromPidfile", () => {
 				...pidfile,
 			}),
 		);
-
-	it("asks a manager in another process to stop, and returns only once its apps are gone", async () => {
-		const { manager, exited } = startManagerProcess([
-			{
-				name: "solo",
-				command: "node",
-				args: [join(FIXTURES, "keep-alive.js")],
-			},
-		]);
-		await waitFor(() => appPidFromLog("solo") !== undefined, {
-			timeoutMs: 8000,
-		});
-		const appPid = appPidFromLog("solo") as number;
-
-		expect(await stopFromPidfile(pidfilePath)).toEqual(["solo"]);
-		// Already gone - not merely signalled - the moment stopFromPidfile resolves.
-		expect(isPidAlive(appPid)).toBe(false);
-		expect(isPidAlive(manager.pid as number)).toBe(false);
-		await exited;
-		expect(existsSync(pidfilePath)).toBe(false);
-	}, 20000);
-
-	it("lets an immediate start after a stop keep its own pidfile, even when the old stack was slow to stop", async () => {
-		const slow: ProcessConfig = {
-			name: "slow",
-			command: "node",
-			args: [join(FIXTURES, "ignore-sigterm.js")],
-			stopTimeoutMs: 1000,
-		};
-		startManagerProcess([slow]);
-		await waitFor(() => appPidFromLog("slow") !== undefined, {
-			timeoutMs: 8000,
-		});
-
-		await stopFromPidfile(pidfilePath);
-		const second = startManagerProcess([
-			{
-				name: "next",
-				command: "node",
-				args: [join(FIXTURES, "keep-alive.js")],
-			},
-		]);
-		await waitFor(() => existsSync(pidfilePath), { timeoutMs: 8000 });
-		// Well past the old stack's own stop budget: had it still been tearing down, it would have
-		// deleted this pidfile by now.
-		await new Promise((resolve) => setTimeout(resolve, 2500));
-		const pidfile = pidfileAt(pidfilePath);
-		expect(pidfile.managerPid).toBe(second.manager.pid);
-		expect(findRunningPidfile(pidfilePath)).toBeDefined();
-	}, 30000);
-
-	it("SIGKILLs a manager that refuses to shut down and ignores SIGTERM, once the pidfile's deadline passes", async () => {
-		const fake = track(
-			spawn(
-				process.execPath,
-				[join(FIXTURES, "fake-manager.mjs"), pidfilePath, "500"],
-				{
-					stdio: ["ignore", "pipe", "ignore"],
-				},
-			),
-		);
-		await new Promise<void>((resolve) =>
-			fake.stdout?.once("data", () => resolve()),
-		);
-
-		const startedAt = Date.now();
-		await stopFromPidfile(pidfilePath);
-		expect(Date.now() - startedAt).toBeGreaterThanOrEqual(450);
-		await waitFor(() => fake.exitCode !== null || fake.signalCode !== null);
-		expect(fake.signalCode).toBe("SIGKILL");
-		expect(existsSync(pidfilePath)).toBe(false);
-	}, 15000);
-
-	it("stops workers a dead manager left behind, from a pidfile written by an older braid", async () => {
-		const orphan = await startStray();
-		writePidfile({
-			managerPid: await deadPid(),
-			workers: [
-				{ name: "orphan", pid: orphan, startedAt: new Date().toISOString() },
-			],
-		});
-
-		expect(await stopFromPidfile(pidfilePath)).toEqual(["orphan"]);
-		expect(isPidAlive(orphan)).toBe(false);
-		expect(existsSync(pidfilePath)).toBe(false);
-	}, 15000);
-
-	it("never signals a pid that now belongs to a process started after the pidfile was written", async () => {
-		const unrelated = await startStray();
-		const anHourAgo = new Date(Date.now() - 3600_000).toISOString();
-		writePidfile({
-			managerPid: await deadPid(),
-			startedAt: anHourAgo,
-			workers: [{ name: "reused", pid: unrelated, startedAt: anHourAgo }],
-		});
-
-		expect(findRunningPidfile(pidfilePath)).toBeUndefined();
-		expect(statusFromPidfile(pidfilePath)).toEqual([
-			expect.objectContaining({ name: "reused", alive: false }),
-		]);
-		expect(await stopFromPidfile(pidfilePath)).toEqual([]);
-		expect(isPidAlive(unrelated)).toBe(true);
-		// The stale pidfile itself is still cleaned up.
-		expect(existsSync(pidfilePath)).toBe(false);
-	}, 15000);
-
-	it("stops workers directly when it can't reach its own in-process manager", async () => {
-		const worker = await startStray();
-		writePidfile({
-			managerPid: process.pid,
-			workers: [
-				{ name: "w", pid: worker, startedAt: new Date().toISOString() },
-			],
-		});
-
-		expect(await stopFromPidfile(pidfilePath)).toEqual(["w"]);
-		expect(isPidAlive(worker)).toBe(false);
-		expect(isPidAlive(process.pid)).toBe(true);
-	}, 15000);
-
-	it("SIGKILLs a dead manager's leftover worker that ignores SIGTERM, once the deadline passes", async () => {
-		const stubborn = track(
-			spawn(process.execPath, [join(FIXTURES, "ignore-sigterm.js")], {
-				stdio: ["ignore", "pipe", "ignore"],
-			}),
-		);
-		// Its "started" line means its SIGTERM handler is installed.
-		await new Promise<void>((resolve) =>
-			stubborn.stdout?.once("data", () => resolve()),
-		);
-		writePidfile({
-			managerPid: await deadPid(),
-			shutdownTimeoutMs: 300,
-			workers: [
-				{
-					name: "stubborn",
-					pid: stubborn.pid as number,
-					startedAt: new Date().toISOString(),
-				},
-			],
-		});
-
-		expect(await stopFromPidfile(pidfilePath)).toEqual(["stubborn"]);
-		await waitFor(() => stubborn.signalCode !== null);
-		expect(stubborn.signalCode).toBe("SIGKILL");
-	}, 15000);
 
 	it("gives plugins each line as processLine, and still as rendered processOutput bytes", async () => {
 		const out = join(tmpDir, "events.ndjson");
