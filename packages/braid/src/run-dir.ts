@@ -10,7 +10,7 @@ import {
 import { dirname, join } from "node:path";
 import { liveRecordedPids, type ProcessRecord } from "./process-identity.js";
 import { acquireStartLock, findLiveStartLock } from "./start-lock.js";
-import type { Pidfile } from "./types.js";
+import type { Pidfile, PidfileWorker } from "./types.js";
 
 /**
  * The run directory (`.braid` by default): the one place that answers "what braid is running
@@ -166,4 +166,24 @@ export function runDir(pidfilePath: string): RunDir {
 			return paths.daemonLog;
 		},
 	};
+}
+
+/** Returns the pidfile's contents, but only if at least one process in it is still the very one
+ *  recorded - a pid since reused by something unrelated doesn't count (see process-identity.ts). */
+export function findRunningPidfile(pidfilePath: string): Pidfile | undefined {
+	const state = runDir(pidfilePath).inspect();
+	return state.kind === "running" ? state.pidfile : undefined;
+}
+
+/** Each process the pidfile records, and whether it's still running. Empty with no pidfile. */
+export function statusFromPidfile(
+	pidfilePath: string,
+): Array<PidfileWorker & { alive: boolean }> {
+	const state = runDir(pidfilePath).inspect();
+	if (state.kind !== "running" && state.kind !== "stale") return [];
+	const live = state.kind === "running" ? state.live : new Set<number>();
+	return state.pidfile.workers.map((worker) => ({
+		...worker,
+		alive: live.has(worker.pid),
+	}));
 }

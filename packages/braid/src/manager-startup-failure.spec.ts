@@ -41,7 +41,8 @@ vi.mock("node:fs", async (importOriginal) => {
 	};
 });
 
-const { runManager, stopFromPidfile } = await import("./manager.js");
+const { runManager } = await import("./manager.js");
+const { stopFromPidfile } = await import("./daemon-client.js");
 
 const FIXTURES = join(dirname(fileURLToPath(import.meta.url)), "__fixtures__");
 
