@@ -35,12 +35,33 @@ type Destination = {
 	 * ordinary append (see the history route below for how a one-generation gap is reinterpreted).
 	 */
 	generation: number;
+	/** The seq the next line written gets - each process's lines are numbered from 1 for the
+	 *  life of this daemon. */
+	nextSeq: number;
+	/** The seq of the current file's first line. Every line in it was written this run, one per
+	 *  write, so line i of the file is `currentStartSeq + i`. */
+	currentStartSeq: number;
+	/** The same for the backup file - undefined when it's a previous run's file, whose lines have
+	 *  no seq. */
+	backupStartSeq: number | undefined;
 };
+
+/** One line this run wrote to a log file, with its seq. */
+type SeqLine = { seq: number; line: string };
 
 /** A live `/api/logs?follow=true` subscriber - `json` picked per-connection (via its own `?json=`
  *  query param), so a plain-text and a `json` client watching the same process each get correctly
- *  different framing from the same underlying output. */
-type Follower = { res: ServerResponse; json: boolean };
+ *  different framing from the same underlying output. `ansi` keeps colors in a json line's text. */
+type Follower = { res: ServerResponse; json: boolean; ansi: boolean };
+
+/** One ndjson line of /api/logs: colors stripped unless `ansi`. */
+function frameLine(
+	name: string,
+	{ seq, line }: SeqLine,
+	ansi: boolean,
+): string {
+	return `${JSON.stringify({ name, text: ansi ? line : stripAnsi(line), seq })}\n`;
+}
 
 /** Renames `filePath` to `${filePath}.1` if it exists, and reports whether it did. */
 function rotateFileIfExists(filePath: string): boolean {
@@ -88,6 +109,12 @@ function parseCursor(raw: string | null): HistoryCursor | undefined {
 		generation: Number.parseInt(match[2], 10),
 		lineIndex: Number.parseInt(match[3], 10),
 	};
+}
+
+/** A non-negative whole `after=` value, or undefined. */
+function parseSeq(raw: string | null): number | undefined {
+	if (raw === null || !/^\d+$/.test(raw)) return undefined;
+	return Number.parseInt(raw, 10);
 }
 
 function readLogLines(filePath: string): string[] {
@@ -165,9 +192,34 @@ export const loggerPlugin: BraidPlugin = {
 				bytesWritten: 0,
 				ended: false,
 				generation: rotated ? 1 : 0,
+				nextSeq: 1,
+				currentStartSeq: 1,
+				backupStartSeq: undefined,
 			};
 			destinations.set(name, destination);
 			return destination;
+		}
+
+		/** The current file's lines, numbered. */
+		function currentLines(destination: Destination): SeqLine[] {
+			return readLogLines(destination.filePath).map((line, i) => ({
+				seq: destination.currentStartSeq + i,
+				line,
+			}));
+		}
+
+		/** Every retained line written this run with a seq after `after`, oldest first. */
+		function linesAfter(destination: Destination, after: number): SeqLine[] {
+			const backup: SeqLine[] =
+				destination.backupStartSeq === undefined
+					? []
+					: readLogLines(`${destination.filePath}.1`).map((line, i) => ({
+							seq: (destination.backupStartSeq as number) + i,
+							line,
+						}));
+			return [...backup, ...currentLines(destination)].filter(
+				(entry) => entry.seq > after,
+			);
 		}
 
 		function rotateNow(name: string): void {
@@ -178,6 +230,8 @@ export const loggerPlugin: BraidPlugin = {
 			if (!destination) return;
 			renameSync(destination.filePath, `${destination.filePath}.1`);
 			destination.stream.reopen();
+			destination.backupStartSeq = destination.currentStartSeq;
+			destination.currentStartSeq = destination.nextSeq;
 			destination.bytesWritten = 0;
 			destination.generation += 1;
 		}
@@ -199,24 +253,19 @@ export const loggerPlugin: BraidPlugin = {
 				timestamps: options.timestamps,
 			});
 			destination.stream.write(rendered);
+			const seq = destination.nextSeq++;
 			destination.bytesWritten += Buffer.byteLength(rendered);
 			if (destination.bytesWritten >= maxSizeBytes) {
 				rotateNow(event.name);
 			}
 
 			// A json follower gets the line as history reads it back from the file: rendered, colors
-			// stripped.
-			let framed: string | undefined;
+			// stripped unless it asked for them.
+			const line: SeqLine = { seq, line: rendered.slice(0, -1) };
 			for (const follower of followersFor(event.name)) {
-				if (!follower.json) {
-					follower.res.write(rendered);
-					continue;
-				}
-				framed ??= `${JSON.stringify({
-					name: event.name,
-					text: stripAnsi(rendered.slice(0, -1)),
-				})}\n`;
-				follower.res.write(framed);
+				follower.res.write(
+					follower.json ? frameLine(event.name, line, follower.ansi) : rendered,
+				);
 			}
 		});
 
@@ -256,6 +305,8 @@ export const loggerPlugin: BraidPlugin = {
 			const follow = url.searchParams.get("follow") === "true";
 			const lines = parseLines(url.searchParams);
 			const json = url.searchParams.get("json") === "true";
+			const ansi = url.searchParams.get("ansi") === "true";
+			const after = parseSeq(url.searchParams.get("after"));
 			const key = name ?? ALL_PROCESSES_KEY;
 
 			if (name && !ctx.getProcesses().some((p) => p.name === name)) {
@@ -272,30 +323,38 @@ export const loggerPlugin: BraidPlugin = {
 				// which portion came from which process is already lost. Same (Map-insertion) process
 				// order as the plain-text branch for the no-name case - not chronologically
 				// interleaved there either, an existing property of this route, not a regression.
-				let jsonLines: Array<{ name: string; text: string }>;
+				// `after` resumes one process's numbering, so it only applies with a name.
+				let jsonLines: Array<{ name: string; entry: SeqLine }>;
 				if (name) {
 					const destination = destinations.get(name);
-					jsonLines = (
-						destination ? readLogLines(destination.filePath) : []
-					).map((line) => ({ name, text: stripAnsi(line) }));
+					const entries = !destination
+						? []
+						: after !== undefined
+							? linesAfter(destination, after)
+							: currentLines(destination);
+					jsonLines = entries.map((entry) => ({ name, entry }));
 				} else {
 					jsonLines = [...destinations].flatMap(([destName, destination]) =>
-						readLogLines(destination.filePath).map((line) => ({
+						currentLines(destination).map((entry) => ({
 							name: destName,
-							text: stripAnsi(line),
+							entry,
 						})),
 					);
 				}
-				if (lines !== undefined) jsonLines = jsonLines.slice(-lines);
+				if (lines !== undefined && !(name && after !== undefined)) {
+					jsonLines = jsonLines.slice(-lines);
+				}
 
 				res.writeHead(200, {
 					"content-type": "application/x-ndjson; charset=utf-8",
 				});
 				res.flushHeaders();
-				for (const line of jsonLines) res.write(`${JSON.stringify(line)}\n`);
+				for (const { name: lineName, entry } of jsonLines) {
+					res.write(frameLine(lineName, entry, ansi));
+				}
 
 				if (follow) {
-					registerFollower(key, { res, json: true });
+					registerFollower(key, { res, json: true, ansi });
 				} else {
 					res.end();
 				}
@@ -324,7 +383,7 @@ export const loggerPlugin: BraidPlugin = {
 			if (initial) res.write(initial);
 
 			if (follow) {
-				registerFollower(key, { res, json: false });
+				registerFollower(key, { res, json: false, ansi: false });
 			} else {
 				res.end();
 			}
@@ -349,7 +408,16 @@ export const loggerPlugin: BraidPlugin = {
 				return;
 			}
 
-			function respond(lines: string[], cursor: HistoryCursor | null): void {
+			const destination = destinations.get(name);
+			// The newest page says which line it's caught up to, so a follow with `after=endSeq`
+			// carries on from exactly there. 0 means nothing has been written this run.
+			const endSeq = destination ? destination.nextSeq - 1 : 0;
+
+			function respond(
+				lines: string[],
+				cursor: HistoryCursor | null,
+				newest = false,
+			): void {
 				res.writeHead(200, { "content-type": "application/json" });
 				res.end(
 					JSON.stringify({
@@ -358,11 +426,11 @@ export const loggerPlugin: BraidPlugin = {
 						// per-line name to attach the way the interleaved /api/logs route needs.
 						lines: json ? lines.map(stripAnsi) : lines,
 						cursor: cursor ? encodeCursor(cursor) : null,
+						...(newest ? { endSeq } : {}),
 					}),
 				);
 			}
 
-			const destination = destinations.get(name);
 			const currentGeneration = destination?.generation ?? 0;
 			const currentPath = destination?.filePath ?? join(dir, `${name}.log`);
 			const backupPath = `${currentPath}.1`;
@@ -374,19 +442,27 @@ export const loggerPlugin: BraidPlugin = {
 				const page = lines.slice(-pageSize);
 				const consumedFrom = lines.length - page.length;
 				if (consumedFrom > 0) {
-					respond(page, {
-						file: "current",
-						generation: currentGeneration,
-						lineIndex: consumedFrom,
-					});
+					respond(
+						page,
+						{
+							file: "current",
+							generation: currentGeneration,
+							lineIndex: consumedFrom,
+						},
+						true,
+					);
 				} else if (existsSync(backupPath)) {
-					respond(page, {
-						file: "backup",
-						generation: currentGeneration,
-						lineIndex: readLogLines(backupPath).length,
-					});
+					respond(
+						page,
+						{
+							file: "backup",
+							generation: currentGeneration,
+							lineIndex: readLogLines(backupPath).length,
+						},
+						true,
+					);
 				} else {
-					respond(page, null);
+					respond(page, null, true);
 				}
 				return;
 			}

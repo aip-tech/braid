@@ -88,7 +88,7 @@ braid logs --json          # one JSON object per line</code></pre>
 							<tbody>
 								<tr><td><code>--follow</code></td><td>Keep streaming new output until <kbd>Ctrl</kbd>+<kbd>C</kbd>.</td></tr>
 								<tr><td><code>--lines &lt;n&gt;</code></td><td>Only the last <code>n</code> lines.</td></tr>
-								<tr><td><code>--json</code></td><td>One <code>{"name", "text"}</code> object per line, colors stripped.</td></tr>
+								<tr><td><code>--json</code></td><td>One <code>{"name", "text", "seq"}</code> object per line, colors stripped. <code>seq</code> numbers each process's lines from 1.</td></tr>
 							</tbody>
 						</table>
 					</div>

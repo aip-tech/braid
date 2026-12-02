@@ -36,6 +36,13 @@ them, and several races between them are gone.
 
 - `processLine` plugin event: one line of a process's log, with its
   `text`, `source` and arrival time `at`.
+- Every log line has a sequence number, `seq`, counting that process's
+  lines from 1 for the life of the daemon. `braid logs --json` and
+  `/api/logs?json=true` include it on each line.
+- `/api/logs` takes `after=<seq>` (with a `name`) to return only the
+  lines after that one, so a follow can resume where it left off, and
+  `ansi=true` to keep colors in json `text`. The newest
+  `/api/logs/history` page gives `endSeq`, the line to follow on from.
 
 ### Changed
 

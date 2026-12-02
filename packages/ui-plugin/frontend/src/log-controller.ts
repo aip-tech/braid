@@ -12,7 +12,7 @@ import { authFetch, TOKEN_REJECTED_MESSAGE } from "./auth.js";
 // overscan buffer) are ever real DOM nodes, so the pane can hold far more history than a flat-
 // HTML-append design without either the DOM or a full re-render growing with it. History before
 // the initial view comes from the paginated `/api/logs/history` route (see core-plugins/logger.ts);
-// the live tail keeps using the existing `follow=true` route.
+// the live tail follows on from exactly where that history ends, by each line's sequence number.
 //
 // This is deliberately framework-agnostic (no Preact import here) - a headless virtualizer plus
 // hand-rolled DOM writes is the same escape hatch a React/Preact integration would reach for
@@ -21,15 +21,6 @@ import { authFetch, TOKEN_REJECTED_MESSAGE } from "./auth.js";
 
 const INITIAL_LOG_LINES = 300;
 const HISTORY_PAGE_LINES = 300;
-// How many of the most recent lines the live-follow route replays on every (re)connect, including
-// the very first one - deliberately small and *always* run through dedupeReplay() against whatever
-// `lines` already holds, rather than trying to distinguish "first connect" (nothing to dedupe
-// against yet) from "reconnect" (needs it) as separate code paths.
-const RECONNECT_REPLAY_LINES = 50;
-// How long to wait after a (re)connect before treating whatever's been buffered as the full replay
-// batch and running the dedupe check - not a line-count threshold, because a quiet process that
-// never reaches RECONNECT_REPLAY_LINES total output would otherwise never resolve at all.
-const REPLAY_RESOLVE_WINDOW_MS = 400;
 const LOG_RETRY_DELAY_MS = 2000;
 // Used only by trimLogLines' isAtEnd() check, not for triggering a load - "load older" is purely
 // button-driven (see LoadOlderState for why).
@@ -55,52 +46,13 @@ type ActiveStream = {
 	retryTimer: ReturnType<typeof setTimeout> | undefined;
 	/** Trailing bytes from the live stream not yet terminated by a newline. */
 	pendingLine: string;
-	/** Lines buffered from the current connection's own replay-tail, held back until
-	 *  REPLAY_RESOLVE_WINDOW_MS elapses so they can be deduped against `lines` in one pass rather
-	 *  than rendered (and possibly duplicated) as they arrive. */
-	replayBuffer: string[];
-	replayResolved: boolean;
+	/** The seq of the newest line shown - a (re)connect asks the server for what comes after it.
+	 *  Undefined until history or the stream has said. */
+	lastSeq: number | undefined;
 	/** Opaque `/api/logs/history` pagination cursor; null means no older history is available. */
 	historyCursor: string | null;
 	historyLoading: boolean;
 };
-
-/**
- * Finds the longest prefix of `replayLines` that's already the tail of `existingLines`, and drops
- * it - every (re)connect (including the very first) replays up to RECONNECT_REPLAY_LINES, which
- * will usually overlap what's already shown (from history, or from before a dropped connection).
- * Content is the only signal available (the plain-text stream carries no line position/sequence
- * number), so a run of identical lines - a repeating health-check message, say - is inherently
- * ambiguous: it might be the exact same bytes replayed again, or genuinely new output that just
- * happens to repeat the same text. Treating every such run as "already seen" risks silently
- * dropping real output; a matched run longer than one line where every line has the *same* text is
- * never trusted wholesale for that reason - it keeps looking for a shorter, unambiguous match
- * instead, favoring an occasional visible duplicate line over losing data.
- *
- * Exported standalone (pure, no DOM/class dependency) so this can be unit-tested on its own.
- */
-export function dropAlreadySeenPrefix(
-	existingLines: string[],
-	replayLines: string[],
-): string[] {
-	const maxOverlap = Math.min(replayLines.length, existingLines.length);
-	for (let overlap = maxOverlap; overlap > 0; overlap--) {
-		const existingTail = existingLines.slice(-overlap);
-		let matches = true;
-		for (let i = 0; i < overlap; i++) {
-			if (existingTail[i] !== replayLines[i]) {
-				matches = false;
-				break;
-			}
-		}
-		if (!matches) continue;
-		const isDegenerateRun =
-			overlap > 1 && existingTail.every((line) => line === existingTail[0]);
-		if (isDegenerateRun) continue;
-		return replayLines.slice(overlap);
-	}
-	return replayLines;
-}
 
 /**
  * Splits `pendingLine + chunk` on newlines, returning every completed line plus the new trailing
@@ -177,8 +129,7 @@ export class LogController {
 			controller,
 			retryTimer: undefined,
 			pendingLine: "",
-			replayBuffer: [],
-			replayResolved: false,
+			lastSeq: undefined,
 			historyCursor: null,
 			historyLoading: true,
 		};
@@ -334,10 +285,12 @@ export class LogController {
 				const data = (await res.json()) as {
 					lines: string[];
 					cursor: string | null;
+					endSeq?: number;
 				};
 				if (this.activeStream === stream) {
 					this.prependHistoryLines(data.lines);
 					stream.historyCursor = data.cursor;
+					stream.lastSeq = data.endSeq;
 					// The initial load populates the pane in one jump rather than incrementally, which
 					// isn't guaranteed to register as "content appended at the end" the way ordinary
 					// live-tail growth does - scroll to the most recent line explicitly rather than
@@ -346,8 +299,8 @@ export class LogController {
 				}
 			}
 		} catch {
-			// Ignored - the live follow stream below still gives at least recent content via its own
-			// replay, "load older" just won't have anything to offer until the page is reloaded.
+			// Ignored - the live follow below then asks for the most recent lines instead, and "load
+			// older" just won't have anything to offer until the page is reloaded.
 		} finally {
 			if (this.activeStream === stream) stream.historyLoading = false;
 		}
@@ -410,28 +363,23 @@ export class LogController {
 		this.refreshVirtualizer();
 	}
 
-	private resolveReplay(stream: ActiveStream): void {
-		stream.replayResolved = true;
-		const fresh = dropAlreadySeenPrefix(
-			this.lines.map((line) => line.text),
-			stream.replayBuffer,
-		);
-		stream.replayBuffer = [];
-		for (const text of fresh) this.pushLiveLine(text);
-	}
-
-	private handleLiveLine(stream: ActiveStream, text: string): void {
-		if (stream.replayResolved) {
-			this.pushLiveLine(text);
-		} else {
-			stream.replayBuffer.push(text);
+	/** Shows one ndjson line from the follow stream, unless it's malformed or already shown. */
+	private handleLiveLine(stream: ActiveStream, raw: string): void {
+		let line: { text: string; seq: number };
+		try {
+			line = JSON.parse(raw);
+		} catch {
+			return;
 		}
+		if (stream.lastSeq !== undefined && line.seq <= stream.lastSeq) return;
+		stream.lastSeq = line.seq;
+		this.pushLiveLine(line.text);
 	}
 
 	private consumeChunk(stream: ActiveStream, chunk: string): void {
 		const { lines, pendingLine } = splitIntoLines(stream.pendingLine, chunk);
 		stream.pendingLine = pendingLine;
-		for (const text of lines) this.handleLiveLine(stream, text);
+		for (const raw of lines) this.handleLiveLine(stream, raw);
 	}
 
 	private scheduleLogRetry(stream: ActiveStream): void {
@@ -450,8 +398,14 @@ export class LogController {
 
 	private async runLogStream(stream: ActiveStream): Promise<void> {
 		try {
+			// After the last line shown, so history and live join with no overlap and no gap - or, if
+			// nothing has said where that is, the most recent lines.
+			const from =
+				stream.lastSeq === undefined
+					? `lines=${INITIAL_LOG_LINES}`
+					: `after=${stream.lastSeq}`;
 			const res = await authFetch(
-				`/api/logs?name=${encodeURIComponent(stream.name)}&follow=true&lines=${RECONNECT_REPLAY_LINES}`,
+				`/api/logs?name=${encodeURIComponent(stream.name)}&follow=true&json=true&ansi=true&${from}`,
 				{ signal: stream.controller.signal },
 			);
 			if (this.activeStream !== stream) return;
@@ -481,23 +435,10 @@ export class LogController {
 			}
 
 			this.callbacks.onStatusChange(undefined);
-			// A partial (no trailing newline) line still buffered from the previous connection wasn't
-			// finished on purpose - that connection just dropped mid-line. Flush it as complete, with
-			// the renderer state it was actually written under, before resetting for this new
-			// connection - the same way a clean stream end already does below - otherwise it's
-			// silently dropped every time a reconnect happens to land mid-line.
-			if (stream.pendingLine) {
-				this.pushLiveLine(stream.pendingLine);
-			}
 			this.liveAnsiUp = new AnsiUp();
+			// Half a line left from a dropped connection is half of a JSON object - this connection
+			// starts after the last whole line, so that line comes again in full.
 			stream.pendingLine = "";
-			stream.replayBuffer = [];
-			stream.replayResolved = false;
-			setTimeout(() => {
-				if (this.activeStream === stream && !stream.replayResolved) {
-					this.resolveReplay(stream);
-				}
-			}, REPLAY_RESOLVE_WINDOW_MS);
 
 			const reader = body.getReader();
 			const decoder = new TextDecoder();
@@ -508,15 +449,8 @@ export class LogController {
 				this.consumeChunk(stream, decoder.decode(value, { stream: true }));
 			}
 			this.consumeChunk(stream, decoder.decode());
-			if (!stream.replayResolved) this.resolveReplay(stream);
-			if (stream.pendingLine) {
-				// The stream ended without a trailing newline on its last line - flush it as complete
-				// rather than silently dropping it, since nothing more is coming to complete it.
-				this.handleLiveLine(stream, stream.pendingLine);
-				stream.pendingLine = "";
-			}
 			// istanbul ignore if -- defensive: everything since the last `this.activeStream !== stream`
-			// check above (consumeChunk, resolveReplay, handleLiveLine) is synchronous, with no await
+			// check above (consumeChunk) is synchronous, with no await
 			// in between - nothing here can change `this.activeStream` before this check runs, making
 			// it always false in practice. Kept for symmetry with that check and as a safety net
 			// against a future refactor introducing an await in this stretch.
