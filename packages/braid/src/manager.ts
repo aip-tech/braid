@@ -1,4 +1,4 @@
-import { type ChildProcess, fork, spawn } from "node:child_process";
+import { type ChildProcess, fork } from "node:child_process";
 import { EventEmitter } from "node:events";
 import {
 	chmodSync,
@@ -16,6 +16,10 @@ import { childEnv } from "./child-env.js";
 import { createControlServer } from "./control-server.js";
 import { CORE_PLUGINS } from "./core-plugins/index.js";
 import {
+	DEFAULT_READY_TIMEOUT_MS,
+	DEFAULT_STOP_TIMEOUT_MS,
+} from "./defaults.js";
+import {
 	validateAutoStart,
 	validateDependsOn,
 	validateProcessNames,
@@ -23,6 +27,7 @@ import {
 	validateStartAfter,
 	validateUniqueNames,
 } from "./dependency-graph.js";
+import { createHookRunner } from "./hook-runner.js";
 import { siblingModulePath, sourceExecArgv } from "./module-path.js";
 import { loadExternalPlugins } from "./plugin-loader.js";
 import {
@@ -56,11 +61,6 @@ const WORKER_PATH = siblingModulePath(import.meta.url, "worker");
 // proceeding regardless.
 const SHUTDOWN_EVENT_TIMEOUT_MS = 2000;
 
-const DEFAULT_HOOK_RETRIES = 5;
-const DEFAULT_HOOK_RETRY_DELAY_MS = 1000;
-const DEFAULT_READY_TIMEOUT_MS = 10_000;
-// How long stopChild waits after SIGTERM before escalating to SIGKILL.
-const DEFAULT_STOP_TIMEOUT_MS = 5000;
 // A worker fork now escalates a stubborn inner app to SIGKILL internally, within its own
 // stopTimeoutMs-bounded SIGTERM handler (worker.ts) - stopChild's own outer timeout for a worker
 // fork (as opposed to a single-process hook child, which has no such inner delay to accommodate)
@@ -451,8 +451,10 @@ export async function runManager(
 	// since workers spawn their apps detached. Used to clean up an app whose worker died without
 	// stopping it first (SIGKILLed, OOM-killed), which would otherwise be left orphaned.
 	const appPids = new WeakMap<ChildProcess, number>();
-	// One-off `dependsOn.run` hook processes currently in flight, so shutdown can kill them too.
-	const hookChildren = new Set<ChildProcess>();
+	// Aborted at shutdown: kills any restart hook still running and skips its remaining retries.
+	const hookAbort = new AbortController();
+	// Restart hooks in flight, so shutdown can wait for each one to have actually exited.
+	const hookRuns = new Set<Promise<boolean>>();
 	const pidfileWorkers: PidfileWorker[] = [];
 	// Dependent names currently mid stop/hook/restart cycle, so an overlapping trigger is skipped.
 	const restarting = new Set<string>();
@@ -768,6 +770,8 @@ export async function runManager(
 		if (shuttingDown) return;
 		shuttingDown = true;
 		exitCode = code;
+		// No restart hook keeps running (or retrying) once a shutdown has begun.
+		hookAbort.abort();
 		// Cleared first, unconditionally: SHUTDOWN_EVENT_TIMEOUT_MS is also 2000ms, so a pollStats()
 		// tick firing mid-shutdown (while children are being tree-killed) is a near-certainty, not
 		// an edge case, if this waited until the teardown Promise.all below. Also required for a
@@ -815,9 +819,7 @@ export async function runManager(
 
 		await Promise.all([
 			...[...children].map(([name, child]) => stopWorker(name, child)),
-			...[...hookChildren].map((child) =>
-				stopChild(child, { label: "hook process" }),
-			),
+			...hookRuns,
 		]);
 		// A worker's 'exit' can come before the last of its output has been read from its pipes -
 		// exactly the lines an app prints while shutting down. Its 'close' means they're drained.
@@ -849,77 +851,33 @@ export async function runManager(
 	};
 	requestShutdownFromPlugin = () => void shutdown(0);
 
-	/**
-	 * Runs a restart hook once, its output line-prefixed with `logName` (the owning process's own
-	 * name) the same way a regular process's output is, and folded into that same log; resolves
-	 * true on a zero exit code.
-	 */
-	function runHookOnce(
+	const hookRunner = createHookRunner({
+		emitOutput: (name, stream, line) =>
+			void safeEmit(emitter, "processOutput", {
+				type: "processOutput",
+				name,
+				stream,
+				chunk: Buffer.from(line),
+			}),
+		timestamps: options.logs?.timestamps,
+	});
+
+	/** Runs a restart hook with retries, its output folded into the owning process's log. */
+	function runHookWithRetries(
 		logName: string,
 		color: string | undefined,
 		hook: RestartHook,
 	): Promise<boolean> {
-		return new Promise((resolve) => {
-			const emitOutput = (stream: "stdout" | "stderr", line: string) =>
-				void safeEmit(emitter, "processOutput", {
-					type: "processOutput",
-					name: logName,
-					stream,
-					chunk: Buffer.from(line),
-				});
-			const stdoutPrefixer = linePrefixer(
-				(line) => emitOutput("stdout", line),
-				logName,
-				color,
-				options.logs?.timestamps,
-			);
-			const stderrPrefixer = linePrefixer(
-				(line) => emitOutput("stderr", line),
-				logName,
-				color,
-				options.logs?.timestamps,
-			);
-
-			const hookChild = spawn(hook.command, hook.args ?? [], {
-				cwd: hook.cwd ? join(baseCwd, hook.cwd) : baseCwd,
-				env: childEnv(process.env),
-			});
-			hookChildren.add(hookChild);
-			hookChild.stdout?.on("data", (chunk: Buffer) =>
-				stdoutPrefixer.write(chunk),
-			);
-			hookChild.stderr?.on("data", (chunk: Buffer) =>
-				stderrPrefixer.write(chunk),
-			);
-			hookChild.on("exit", (code) => {
-				stdoutPrefixer.flush();
-				stderrPrefixer.flush();
-				hookChildren.delete(hookChild);
-				resolve(code === 0);
-			});
-			hookChild.on("error", () => {
-				stdoutPrefixer.flush();
-				stderrPrefixer.flush();
-				hookChildren.delete(hookChild);
-				resolve(false);
-			});
+		const run = hookRunner.run(hook, {
+			name: logName,
+			color,
+			cwd: baseCwd,
+			env: process.env,
+			signal: hookAbort.signal,
 		});
-	}
-
-	/** Retries a restart hook, since whatever it needs (a dependency, a build) may still be catching up. */
-	async function runHookWithRetries(
-		logName: string,
-		color: string | undefined,
-		hook: RestartHook,
-	): Promise<boolean> {
-		const retries = hook.retries ?? DEFAULT_HOOK_RETRIES;
-		const retryDelayMs = hook.retryDelayMs ?? DEFAULT_HOOK_RETRY_DELAY_MS;
-		for (let attempt = 0; attempt <= retries; attempt++) {
-			if (shuttingDown) return false;
-			if (await runHookOnce(logName, color, hook)) return true;
-			if (attempt < retries) await delay(retryDelayMs);
-		}
-		return false;
+		hookRuns.add(run);
+		void run.finally(() => hookRuns.delete(run));
+		return run;
 	}
 
 	/** Stops one worker fork on purpose (marking it so its exit isn't mistaken for a crash). */

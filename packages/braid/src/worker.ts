@@ -3,6 +3,18 @@ import { join, resolve } from "node:path";
 import { type FSWatcher, watch as watchFiles } from "chokidar";
 import treeKill from "tree-kill";
 import { childEnv } from "./child-env.js";
+import {
+	DEFAULT_EXT,
+	DEFAULT_HOOK_RETRIES,
+	DEFAULT_HOOK_RETRY_DELAY_MS,
+	DEFAULT_MAX_RESTART_DELAY_MS,
+	DEFAULT_MAX_RESTARTS,
+	DEFAULT_MIN_UPTIME_MS,
+	DEFAULT_RESTART_DELAY_MS,
+	DEFAULT_STOP_TIMEOUT_MS,
+	RESTART_DEBOUNCE_MS,
+	SIGKILL_EXIT_WAIT_MS,
+} from "./defaults.js";
 import { type LinePrefixer, linePrefixer } from "./prefix.js";
 import type {
 	ProcessConfig,
@@ -10,25 +22,14 @@ import type {
 	WorkerStatusMessage,
 } from "./types.js";
 
-// Exported (alongside the other tuning constants below) so worker.spec.ts can drive its fake-timer
-// tests off the exact same values, instead of duplicating - and risking silently drifting from -
-// magic numbers of its own.
-export const DEFAULT_EXT = "ts,js,json";
-// Coalesces multiple files saved together into one restart cycle.
-export const RESTART_DEBOUNCE_MS = 100;
-export const DEFAULT_HOOK_RETRIES = 5;
-export const DEFAULT_HOOK_RETRY_DELAY_MS = 1000;
-// How long a watch-triggered restart waits after SIGTERM before escalating to SIGKILL.
-export const DEFAULT_STOP_TIMEOUT_MS = 5000;
-export const DEFAULT_MAX_RESTARTS = 10;
-export const DEFAULT_RESTART_DELAY_MS = 1000;
-export const DEFAULT_MIN_UPTIME_MS = 1000;
-// How long to keep waiting for an exit after SIGKILL before giving up on ever seeing one - a lost
-// exit event must not hang a stop (or every later restart) forever.
-export const SIGKILL_EXIT_WAIT_MS = 2000;
-// Ceiling on a single autoRestart backoff wait - not user-configurable, just a backstop against a
-// pathological restartDelayMs producing multi-minute per-attempt waits.
-export const DEFAULT_MAX_RESTART_DELAY_MS = 10_000;
+// Re-exported for worker.spec.ts, which drives its fake-timer tests off these exact values.
+export {
+	DEFAULT_MAX_RESTART_DELAY_MS,
+	DEFAULT_RESTART_DELAY_MS,
+	RESTART_DEBOUNCE_MS,
+	SIGKILL_EXIT_WAIT_MS,
+};
+
 // Mirrors nodemon's own default ignore list (its `ignore-by-default` dependency) - deliberately
 // not extended with dotfile exclusion, which nodemon does *not* do by default either, so a
 // config watching a dotfile (.env, .eslintrc.js) keeps working.
