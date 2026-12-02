@@ -1,6 +1,6 @@
 {
 	"name": "@aip-tech/braid",
-	"version": "0.10.0",
+	"version": "0.11.0",
 	"description": "Run every process your project needs as one stack: restarts on file changes, dependencies between processes, crash handling, persistent logs and real per-app CPU and memory, from one config file.",
 	"license": "MIT",
 	"homepage": "https://aip-tech.github.io/braid",

@@ -5,7 +5,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project is pre-1.0, so backwards-incompatible changes can land in a
 minor version bump.
 
-## [Unreleased]
+## [0.8.0] - 2026-12-02
 
 Requires `@aip-tech/braid` 0.11.0 or later.
 
