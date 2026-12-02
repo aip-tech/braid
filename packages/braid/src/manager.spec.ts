@@ -58,6 +58,35 @@ vi.mock("./process-stats.js", async (importOriginal) => {
 	};
 });
 
+// Wraps the real port lookup the same way: a test can hold one lookup open until it says so (to
+// restart the app underneath it), or force a failure. No-ops for every other test.
+const portsControl = vi.hoisted(() => ({
+	hold: undefined as Promise<void> | undefined,
+	lookups: 0,
+	/** Report every tree as uninspectable - another user's processes, say. */
+	uninspectable: false,
+	forceRejectWith: undefined as unknown,
+}));
+vi.mock("./listening-ports.js", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("./listening-ports.js")>();
+	return {
+		...actual,
+		portsOfTrees: async (...args: Parameters<typeof actual.portsOfTrees>) => {
+			portsControl.lookups++;
+			if (portsControl.forceRejectWith !== undefined) {
+				throw portsControl.forceRejectWith;
+			}
+			const result = portsControl.uninspectable
+				? new Map<number, number[]>()
+				: await actual.portsOfTrees(...args);
+			const hold = portsControl.hold;
+			portsControl.hold = undefined;
+			await hold;
+			return result;
+		},
+	};
+});
+
 const __dirname = dirname(fileURLToPath(import.meta.url));
 /** The run's pidfile, read through the run directory - live or stale, it must be there. */
 function pidfileAt(pidfilePath: string): Pidfile {
@@ -3011,6 +3040,171 @@ describe("process stats", () => {
 			expect(load?.memory).toBeGreaterThan(140 * 1024 * 1024);
 			// The child burns ~50% of a core; leave room for a loaded CI machine.
 			expect(load?.cpu).toBeGreaterThan(20);
+
+			await stopFromPidfile(pidfilePath);
+			expect(await managerPromise).toBe(0);
+		},
+		30_000,
+	);
+
+	it.skipIf(process.platform === "win32")(
+		"keeps a lookup that started before a restart from reporting the old app's ports",
+		async () => {
+			const child = `const s = require("node:net").createServer().listen(0, () => console.log("port " + s.address().port)); setInterval(() => {}, 1000)`;
+			const managerPromise = runManager(
+				[{ name: "server", command: "node", args: ["-e", child] }],
+				pidfilePath,
+				{ statsPollIntervalMs: 60_000 },
+			);
+			await waitFor(() => existsSync(pidfilePath));
+			const pidfile = pidfileAt(pidfilePath);
+			let release!: () => void;
+			portsControl.hold = new Promise((resolve) => {
+				release = resolve;
+			});
+			portsControl.lookups = 0;
+			// The lookup 2s after the start is now held open, with the old app's ports in hand.
+			await waitFor(() => portsControl.lookups === 1, { timeoutMs: 5000 });
+			const restarted = await fetch(
+				`http://127.0.0.1:${pidfile.controlPort}/api/processes/restart?name=server`,
+				{
+					method: "POST",
+					headers: { Authorization: `Bearer ${pidfile.controlToken}` },
+				},
+			);
+			expect(restarted.status).toBe(200);
+			// The new app's own lookup comes due while the old one is still held, and is skipped.
+			await new Promise((resolve) => setTimeout(resolve, 2500));
+			expect(portsControl.lookups).toBe(1);
+			release();
+			await new Promise((resolve) => setTimeout(resolve, 100));
+			const status = await fetch(
+				`http://127.0.0.1:${pidfile.controlPort}/api/status`,
+				{ headers: { Authorization: `Bearer ${pidfile.controlToken}` } },
+			);
+			const server = (
+				(await status.json()) as Array<{ name: string; ports?: number[] }>
+			).find((row) => row.name === "server");
+			expect(server?.ports).toBeUndefined();
+
+			await stopFromPidfile(pidfilePath);
+			expect(await managerPromise).toBe(0);
+		},
+		30_000,
+	);
+
+	it("logs a port lookup failure once, until a lookup succeeds again", async () => {
+		const writeSpy = vi
+			.spyOn(process.stderr, "write")
+			.mockImplementation(() => true);
+		const failures = () =>
+			writeSpy.mock.calls
+				.map((call) => String(call[0]))
+				.filter((line) => line.includes("listening port lookup failed"));
+		const managerPromise = runManager(
+			[
+				{
+					name: "solo",
+					command: "node",
+					args: [join(FIXTURES, "keep-alive.js")],
+				},
+			],
+			pidfilePath,
+			// Ports every 5th poll: every 150ms.
+			{ statsPollIntervalMs: 30 },
+		);
+		await waitFor(() => existsSync(pidfilePath));
+		try {
+			portsControl.forceRejectWith = "a plain string rejection";
+			await waitFor(() => failures().length > 0);
+			await new Promise((resolve) => setTimeout(resolve, 400));
+			expect(failures()).toEqual([
+				expect.stringContaining(
+					"listening port lookup failed (will keep retrying): a plain string rejection",
+				),
+			]);
+
+			portsControl.forceRejectWith = undefined;
+			const before = portsControl.lookups;
+			await waitFor(() => portsControl.lookups > before + 1);
+			portsControl.forceRejectWith = new Error("lsof is missing");
+			await waitFor(() => failures().length > 1);
+			expect(failures()[1]).toContain(": lsof is missing");
+		} finally {
+			portsControl.forceRejectWith = undefined;
+			writeSpy.mockRestore();
+		}
+
+		await stopFromPidfile(pidfilePath);
+		await managerPromise;
+	}, 15000);
+
+	it.skipIf(process.platform === "win32")(
+		"reports the ports the app's process tree listens on, soon after it starts",
+		async () => {
+			// The app itself listens on nothing; the child it starts does.
+			const child = `const s = require("node:net").createServer().listen(0, () => console.log("port " + s.address().port))`;
+			const managerPromise = runManager(
+				[
+					{
+						name: "server",
+						command: "node",
+						args: [
+							"-e",
+							`require("node:child_process").spawn(process.execPath, ["-e", ${JSON.stringify(child)}], { stdio: "inherit" }); setInterval(() => {}, 1000)`,
+						],
+					},
+				],
+				pidfilePath,
+				// Ports are looked up every 5th poll (every 5s here, later than the port shows up)
+				// and once shortly after the app starts.
+				{ statsPollIntervalMs: 1000 },
+			);
+			await waitFor(() => existsSync(pidfilePath));
+			const pidfile = pidfileAt(pidfilePath);
+			const logPath = join(dirname(pidfilePath), "logs", "server.log");
+			await waitFor(
+				() =>
+					existsSync(logPath) && /port \d+/.test(readFileSync(logPath, "utf8")),
+				{ timeoutMs: 10_000 },
+			);
+			const port = Number(
+				/port (\d+)/.exec(readFileSync(logPath, "utf8"))?.[1],
+			);
+
+			let ports: number[] | undefined;
+			const deadline = Date.now() + 8000;
+			while (Date.now() < deadline && !ports?.includes(port)) {
+				const response = await fetch(
+					`http://127.0.0.1:${pidfile.controlPort}/api/status`,
+					{ headers: { Authorization: `Bearer ${pidfile.controlToken}` } },
+				);
+				ports = (
+					(await response.json()) as Array<{ name: string; ports?: number[] }>
+				).find((row) => row.name === "server")?.ports;
+				await new Promise((resolve) => setTimeout(resolve, 200));
+			}
+			expect(ports).toEqual([port]);
+
+			// Once the tree can no longer be inspected, its ports stop being shown.
+			portsControl.uninspectable = true;
+			try {
+				let after: number[] | undefined = ports;
+				const until = Date.now() + 8000;
+				while (Date.now() < until && after !== undefined) {
+					await new Promise((resolve) => setTimeout(resolve, 200));
+					const response = await fetch(
+						`http://127.0.0.1:${pidfile.controlPort}/api/status`,
+						{ headers: { Authorization: `Bearer ${pidfile.controlToken}` } },
+					);
+					after = (
+						(await response.json()) as Array<{ name: string; ports?: number[] }>
+					).find((row) => row.name === "server")?.ports;
+				}
+				expect(after).toBeUndefined();
+			} finally {
+				portsControl.uninspectable = false;
+			}
 
 			await stopFromPidfile(pidfilePath);
 			expect(await managerPromise).toBe(0);

@@ -14,6 +14,8 @@ Requires `@aip-tech/braid` 0.11.0 or later.
 - A process's configured `url` shows under its name in the table and in
   its detail view, as a link that opens in a new tab. Only `http` and
   `https` addresses become links.
+- The ports a process is listening on show beside it, in the table and
+  its detail view (`:3000 :9229`).
 
 ### Changed
 

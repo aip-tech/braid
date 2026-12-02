@@ -757,8 +757,11 @@ async function runStatusCommand(
 			status.alive && status.startedAt
 				? `  up ${formatUptime(status.startedAt)}`
 				: "";
+		const ports = status.ports?.length
+			? `  ports ${status.ports.join(", ")}`
+			: "";
 		console.log(
-			`${status.alive ? "●" : "○"} ${status.name}  pid ${status.appPid ?? status.pid}  ${status.alive ? "running" : "stopped"}${cpu}${memory}${restarts}${uptime}`,
+			`${status.alive ? "●" : "○"} ${status.name}  pid ${status.appPid ?? status.pid}  ${status.alive ? "running" : "stopped"}${cpu}${memory}${restarts}${uptime}${ports}`,
 		);
 	}
 	return 0;

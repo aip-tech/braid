@@ -2,6 +2,7 @@ import {
 	displayPid,
 	formatCpu,
 	formatMemory,
+	formatPorts,
 	formatStarted,
 	formatUptime,
 	type ProcessStatus,
@@ -48,13 +49,21 @@ export function TableView({
 					// genuine first start through the restart action would wrongly cascade to its
 					// own dependents, which a real first start must not do.
 					const neverStarted = process.startedAt === undefined;
+					const ports = process.ports ?? [];
 					return (
 						<tr key={process.name}>
 							<td>
 								<a href={`#/process/${encodeURIComponent(process.name)}`}>
 									{process.name}
 								</a>
-								<ProcessUrl url={process.url} />
+								{(process.url !== undefined || ports.length > 0) && (
+									<div class="process-extra">
+										<ProcessUrl url={process.url} />
+										{ports.length > 0 && (
+											<span class="process-ports">{formatPorts(ports)}</span>
+										)}
+									</div>
+								)}
 								{rowError && <div class="row-error">{rowError}</div>}
 							</td>
 							<td>

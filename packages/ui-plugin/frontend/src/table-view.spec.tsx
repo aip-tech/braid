@@ -339,3 +339,39 @@ describe("TableView url", () => {
 		expect(renderRow().querySelector(".process-url")).toBeNull();
 	});
 });
+
+describe("TableView ports", () => {
+	function renderRow(overrides: Partial<ProcessStatus>) {
+		act(() =>
+			render(
+				<TableView
+					processes={[makeProcess(overrides)]}
+					pending={new Set()}
+					rowErrors={new Map()}
+					onAction={() => {}}
+				/>,
+				container,
+			),
+		);
+		return container.querySelector("tbody tr td") as HTMLElement;
+	}
+
+	it("lists the ports a process is listening on under its name", () => {
+		expect(
+			renderRow({ ports: [3000, 9229] }).querySelector(".process-ports")
+				?.textContent,
+		).toBe(":3000 :9229");
+	});
+
+	it("shows them beside the url when there's both", () => {
+		const cell = renderRow({ url: "http://localhost:3000", ports: [3000] });
+		expect(cell.querySelector("a.process-url")).not.toBeNull();
+		expect(cell.querySelector(".process-ports")?.textContent).toBe(":3000");
+	});
+
+	it("shows nothing for a process with no known ports, or none open", () => {
+		expect(renderRow({}).textContent).toBe("api");
+		// Not even a stray "0" from an empty list's length.
+		expect(renderRow({ ports: [] }).textContent).toBe("api");
+	});
+});

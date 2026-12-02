@@ -368,6 +368,10 @@ export type PluginContext = {
 		/** Total completed restarts (watch-triggered, `autoRestart`, manual, or `dependsOn`-cascaded)
 		 *  since this daemon started - 0, not absent, for a process that hasn't restarted. */
 		restartCount: number;
+		/** The TCP ports the app and every process it started are listening on, sorted. Refreshed
+		 *  every few stats polls and shortly after each start; absent until first looked up, while
+		 *  stopped, on Windows, and if the lookup can't run (no `lsof` on macOS). */
+		ports?: number[];
 		/** This process's own `ProcessConfig.url`, if it set one. Purely informational. */
 		url?: string;
 	}>;

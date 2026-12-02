@@ -223,19 +223,23 @@ button:disabled {
 	font-size: 0.8rem;
 }
 
-.process-url {
-	display: block;
+.process-extra {
+	display: flex;
+	gap: 0.6rem;
 	color: var(--muted);
 	font-size: 0.8rem;
+}
+
+.process-url {
+	color: var(--muted);
 }
 
 a.process-url:hover {
 	color: var(--accent);
 }
 
-.detail-meta .process-url {
-	display: inline;
-	font-size: inherit;
+.process-ports {
+	font-variant-numeric: tabular-nums;
 }
 
 .error {
