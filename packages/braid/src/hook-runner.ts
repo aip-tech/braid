@@ -2,13 +2,9 @@ import { type ChildProcess, spawn } from "node:child_process";
 import { join } from "node:path";
 import treeKill from "tree-kill";
 import { childEnv } from "./child-env.js";
-import {
-	DEFAULT_HOOK_RETRIES,
-	DEFAULT_HOOK_RETRY_DELAY_MS,
-	DEFAULT_STOP_TIMEOUT_MS,
-} from "./defaults.js";
+import { DEFAULT_STOP_TIMEOUT_MS } from "./defaults.js";
 import { lineSplitter } from "./line-splitter.js";
-import type { RestartHook } from "./types.js";
+import type { ResolvedHook } from "./resolve-config.js";
 
 /** Receives each line a hook prints, without its newline, under its process's name. */
 export type HookOutputSink = (
@@ -31,7 +27,7 @@ export type HookRunOptions = {
 export type HookRunner = {
 	/** Runs `hook` with retries; resolves true on a zero exit, false once retries run out or the
 	 *  run is aborted. An aborted run resolves only once its hook process has actually exited. */
-	run(hook: RestartHook, options: HookRunOptions): Promise<boolean>;
+	run(hook: ResolvedHook, options: HookRunOptions): Promise<boolean>;
 };
 
 export function createHookRunner({
@@ -43,7 +39,7 @@ export function createHookRunner({
 	killTimeoutMs?: number;
 }): HookRunner {
 	function runOnce(
-		hook: RestartHook,
+		hook: ResolvedHook,
 		options: HookRunOptions,
 	): Promise<boolean> {
 		return new Promise((resolve) => {
@@ -103,8 +99,7 @@ export function createHookRunner({
 
 	return {
 		async run(hook, options) {
-			const retries = hook.retries ?? DEFAULT_HOOK_RETRIES;
-			const retryDelayMs = hook.retryDelayMs ?? DEFAULT_HOOK_RETRY_DELAY_MS;
+			const { retries, retryDelayMs } = hook;
 			for (let attempt = 0; attempt <= retries; attempt++) {
 				if (options.signal?.aborted) return false;
 				if (await runOnce(hook, options)) return !options.signal?.aborted;

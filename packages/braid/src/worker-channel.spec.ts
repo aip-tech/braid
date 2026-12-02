@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { resolveConfig } from "./resolve-config.js";
 import type { ProcessConfig } from "./types.js";
 import {
 	type ChannelLine,
@@ -29,6 +30,10 @@ async function waitFor(check: () => boolean, timeoutMs = 8000): Promise<void> {
 	}
 }
 
+/** A config as braid runs it, defaults filled in. */
+const resolved = (config: ProcessConfig) =>
+	resolveConfig([config], "test").processes[0];
+
 describe("createWorkerSpawner", () => {
 	let dir: string;
 	let events: WorkerEvent[];
@@ -49,12 +54,12 @@ describe("createWorkerSpawner", () => {
 
 	function spawnApp(script: string, extra: Partial<ProcessConfig> = {}) {
 		const spawnWorker = createWorkerSpawner({
-			config: {
+			config: resolved({
 				name: "app",
 				command: process.execPath,
 				args: ["-e", script],
 				...extra,
-			},
+			}),
 			baseCwd: dir,
 			emitLine: (line) => logged.push(line),
 		});
@@ -188,7 +193,7 @@ describe("createWorkerSpawner", () => {
 
 	it("reports a command that can't be spawned as a spawn error", async () => {
 		const spawnWorker = createWorkerSpawner({
-			config: { name: "app", command: "braid-no-such-command" },
+			config: resolved({ name: "app", command: "braid-no-such-command" }),
 			baseCwd: dir,
 			emitLine: (line) => logged.push(line),
 		});

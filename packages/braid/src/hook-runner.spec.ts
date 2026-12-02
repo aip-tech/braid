@@ -9,15 +9,21 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createHookRunner } from "./hook-runner.js";
+import type { ResolvedHook } from "./resolve-config.js";
 import type { RestartHook } from "./types.js";
 
 type Line = { name: string; stream: "stdout" | "stderr"; line: string };
 
+/** A hook as braid runs it, its retry defaults filled in. */
+function hook(fields: RestartHook): ResolvedHook {
+	return { retries: 5, retryDelayMs: 1000, ...fields };
+}
+
 function nodeHook(
 	script: string,
 	extra: Partial<RestartHook> = {},
-): RestartHook {
-	return { command: process.execPath, args: ["-e", script], ...extra };
+): ResolvedHook {
+	return hook({ command: process.execPath, args: ["-e", script], ...extra });
 }
 
 describe("createHookRunner", () => {
@@ -92,7 +98,7 @@ describe("createHookRunner", () => {
 
 	it("resolves false for a command that can't be spawned", async () => {
 		const ok = await runner.run(
-			{ command: "braid-no-such-command", retries: 0 },
+			hook({ command: "braid-no-such-command", retries: 0 }),
 			{ name: "api", cwd: dir, env: process.env },
 		);
 		expect(ok).toBe(false);

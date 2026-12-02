@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { resolveConfig } from "./resolve-config.js";
 import {
 	APP_CLOSE_WAIT_MS,
 	parseStatus,
@@ -19,7 +20,10 @@ describe("workerStopTimeoutMs", () => {
 		5000,
 		60_000,
 	])("outlasts the worker's own slowest stop, with room for its report (stopTimeoutMs %s)", (stopTimeoutMs) => {
-		const config = { name: "app", command: "node", stopTimeoutMs };
+		const config = resolveConfig(
+			[{ name: "app", command: "node", stopTimeoutMs }],
+			"test",
+		).processes[0];
 		const workerWorstCase =
 			(stopTimeoutMs ?? 5000) + SIGKILL_EXIT_WAIT_MS + APP_CLOSE_WAIT_MS;
 		expect(
@@ -30,7 +34,10 @@ describe("workerStopTimeoutMs", () => {
 
 describe("the spawn handshake", () => {
 	it("hands the worker its config", () => {
-		const config = { name: "web", command: "node", args: ["server.js"] };
+		const config = resolveConfig(
+			[{ name: "web", command: "node", args: ["server.js"] }],
+			"test",
+		).processes[0];
 		expect(readWorkerSettings(workerEnv(config))).toEqual(config);
 	});
 

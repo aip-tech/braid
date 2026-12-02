@@ -18,19 +18,16 @@ import { installFatalHandlers } from "./fatal-handlers.js";
 import { runManager, shutdownBudgetMs } from "./manager.js";
 import { siblingModulePath, sourceExecArgv } from "./module-path.js";
 import { braidTag } from "./prefix.js";
+import { type ResolvedConfig, resolveConfig } from "./resolve-config.js";
 import { runDir } from "./run-dir.js";
 import type {
 	BraidConfig,
 	DaemonHandshakeMessage,
 	DaemonInput,
 	DaemonInputMessage,
-	ProcessConfig,
 } from "./types.js";
 
 const DAEMON_PATH = siblingModulePath(import.meta.url, "daemon");
-// How long `start` waits for the daemon to confirm it's up before giving up, unless the config's own
-// `startupTimeoutMs` overrides it.
-const DAEMON_READY_TIMEOUT_MS = 5000;
 // After giving up, how long `start` waits for the SIGTERMed daemon to actually exit - so an
 // immediate re-run of `start` doesn't trip over a daemon that's still tearing down.
 const DAEMON_STOP_WAIT_MS = 3000;
@@ -122,41 +119,6 @@ export function parseArgs(argv: string[], cwd: string): ParsedArgs {
 	};
 }
 
-const CONFIG_SHAPE_ERROR = (configPath: string): string =>
-	`braid config at ${configPath} must default-export a non-empty array or a { processes } object`;
-
-/** Normalizes a config file's default export to a BraidConfig. */
-/**
- * Throws a clear, per-entry message if any process config is missing the two fields every
- * downstream consumer (spawnWorker, the pidfile, the per-process log file) assumes are present -
- * without this, a config typo (a missing `command`, a `name` left as `undefined`) only surfaced
- * as an obscure runtime error inside a freshly-forked worker, well after the config had already
- * been accepted and other processes had already started.
- */
-function validateProcessConfigShapes(
-	processes: unknown[],
-	configPath: string,
-): asserts processes is ProcessConfig[] {
-	processes.forEach((entry, index) => {
-		if (!entry || typeof entry !== "object") {
-			throw new Error(
-				`braid config at ${configPath}: processes[${index}] must be an object`,
-			);
-		}
-		const { name, command } = entry as Record<string, unknown>;
-		if (typeof name !== "string" || name.length === 0) {
-			throw new Error(
-				`braid config at ${configPath}: processes[${index}] is missing a "name" string`,
-			);
-		}
-		if (typeof command !== "string" || command.length === 0) {
-			throw new Error(
-				`braid config at ${configPath}: process "${name}" is missing a "command" string`,
-			);
-		}
-	});
-}
-
 /**
  * A pointer for the config-load failures that aren't the config's own fault: a `.ts` config on a
  * Node that can't run TypeScript natively (type stripping is on by default only from 22.18), and a
@@ -181,7 +143,14 @@ export function configLoadHint(
 	return "";
 }
 
-export async function loadConfig(configPath: string): Promise<BraidConfig> {
+/**
+ * Imports the config at `configPath` and resolves it: checked, and its defaults filled in, before
+ * anything forks. `noWatch` strips watching first - see applyNoWatch.
+ */
+export async function loadConfig(
+	configPath: string,
+	{ noWatch = false }: { noWatch?: boolean } = {},
+): Promise<ResolvedConfig> {
 	if (!existsSync(configPath)) {
 		throw new Error(`braid config not found at ${configPath}`);
 	}
@@ -197,52 +166,28 @@ export async function loadConfig(configPath: string): Promise<BraidConfig> {
 			}${configLoadHint(error, configPath)}`,
 		);
 	}
-	const exported = mod.default;
-
-	if (Array.isArray(exported)) {
-		if (exported.length === 0) {
-			throw new Error(CONFIG_SHAPE_ERROR(configPath));
-		}
-		validateProcessConfigShapes(exported, configPath);
-		return { processes: exported };
-	}
-
-	if (exported && typeof exported === "object") {
-		const {
-			processes,
-			plugins,
-			logs,
-			foreground,
-			statsPollIntervalMs,
-			startupTimeoutMs,
-		} = exported as Partial<BraidConfig>;
-		if (!Array.isArray(processes) || processes.length === 0) {
-			throw new Error(CONFIG_SHAPE_ERROR(configPath));
-		}
-		if (plugins !== undefined && !Array.isArray(plugins)) {
-			throw new Error(
-				`braid config at ${configPath}'s "plugins" must be an array`,
+	let input = mod.default;
+	if (noWatch) {
+		// Before resolving, so a beforeRestart left without its watch paths is stripped rather
+		// than rejected. Anything that isn't a config at all is left for resolveConfig to reject.
+		const config = Array.isArray(input) ? { processes: input } : input;
+		const isConfig =
+			typeof config === "object" &&
+			config !== null &&
+			Array.isArray((config as BraidConfig).processes) &&
+			(config as BraidConfig).processes.every(
+				(entry) => typeof entry === "object" && entry !== null,
 			);
-		}
-		validateProcessConfigShapes(processes, configPath);
-		return {
-			processes,
-			plugins,
-			logs,
-			foreground,
-			statsPollIntervalMs,
-			startupTimeoutMs,
-		};
+		if (isConfig) input = applyNoWatch(config as BraidConfig);
 	}
-
-	throw new Error(CONFIG_SHAPE_ERROR(configPath));
+	return resolveConfig(input, configPath);
 }
 
 /**
  * Strips `watch`/`beforeRestart` from every process config for this run only - the config file on
  * disk is untouched. `beforeRestart` is dropped alongside `watch` (not left in place) since it only
- * ever fires from inside a watch-triggered restart (see manager.ts's own "sets beforeRestart but no
- * watch paths" startup validation) - leaving it set with `watch` gone would trip that same check.
+ * ever fires from inside a watch-triggered restart - leaving it set with `watch` gone would trip
+ * resolve-config.ts's "sets beforeRestart but no watch paths" check when the daemon resolves it.
  * Logs which process names were affected so the divergence from the config file isn't silent.
  */
 export function applyNoWatch(config: BraidConfig): BraidConfig {
@@ -280,7 +225,7 @@ type DaemonStartOutcome =
  *  mocked - those outcomes are all rare-failure-mode/timing paths that a real forked daemon can't
  *  be made to hit deterministically from a test. */
 export async function startDaemon(
-	config: BraidConfig,
+	config: ResolvedConfig,
 	configPath: string,
 	pidfilePath: string,
 	cwd: string,
@@ -330,7 +275,7 @@ export async function startDaemon(
 		};
 	}
 
-	const readyTimeoutMs = config.startupTimeoutMs ?? DAEMON_READY_TIMEOUT_MS;
+	const readyTimeoutMs = config.startupTimeoutMs;
 	let timedOut = false;
 	const outcome = await new Promise<DaemonStartOutcome>((settle) => {
 		const timeout = setTimeout(() => {
@@ -497,7 +442,7 @@ function printStartupSummary(
  * resolves.
  */
 async function runForeground(
-	config: BraidConfig,
+	config: ResolvedConfig,
 	configPath: string,
 	pidfilePath: string,
 	cwd: string,
@@ -596,9 +541,8 @@ async function runStartCommand({
 		);
 		return 1;
 	}
-	const loadedConfig = await loadConfig(configPath);
-	const config = noWatch ? applyNoWatch(loadedConfig) : loadedConfig;
-	const runInForeground = foreground ?? config.foreground ?? false;
+	const config = await loadConfig(configPath, { noWatch });
+	const runInForeground = foreground ?? config.foreground;
 	if (runInForeground) {
 		return runForeground(config, configPath, pidfilePath, cwd, connect);
 	}

@@ -3,14 +3,6 @@ import { join } from "node:path";
 import { createControlServer } from "./control-server.js";
 import { CORE_PLUGINS } from "./core-plugins/index.js";
 import { DEFAULT_STOP_TIMEOUT_MS } from "./defaults.js";
-import {
-	validateAutoStart,
-	validateDependsOn,
-	validateProcessNames,
-	validateReadyPattern,
-	validateStartAfter,
-	validateUniqueNames,
-} from "./dependency-graph.js";
 import { createHookRunner } from "./hook-runner.js";
 import { portsOfTrees } from "./listening-ports.js";
 import { loadExternalPlugins } from "./plugin-loader.js";
@@ -27,6 +19,7 @@ import {
 	readProcessTable,
 	type TreeStats,
 } from "./process-stats.js";
+import { type ResolvedProcess, resolveConfig } from "./resolve-config.js";
 import { findRunningPidfile, runDir } from "./run-dir.js";
 import {
 	createSlot,
@@ -51,9 +44,6 @@ import { workerStopTimeoutMs } from "./worker-protocol.js";
 // proceeding regardless.
 const SHUTDOWN_EVENT_TIMEOUT_MS = 2000;
 
-// Matches the dashboard's own existing poll cadence (frontend/src/app.tsx), per the roadmap's
-// preference to reuse it rather than add a second one.
-const STATS_POLL_INTERVAL_MS = 2000;
 // Listening ports change rarely and cost more to look up than cpu/memory, so they're refreshed
 // every few stats polls - and once shortly after each app starts, when a server usually opens its.
 const PORTS_EVERY_STATS_POLLS = 5;
@@ -96,27 +86,12 @@ export type RunManagerOptions = {
  * window, plus the slowest single stop (they run in parallel - each worker's own outer budget, or
  * the default a hook child gets), plus a margin. Used to size the fatal-error watchdog.
  */
-export function shutdownBudgetMs(configs: ProcessConfig[]): number {
+export function shutdownBudgetMs(configs: ResolvedProcess[]): number {
 	const slowestStop = Math.max(
 		DEFAULT_STOP_TIMEOUT_MS,
 		...configs.map((config) => workerStopTimeoutMs(config)),
 	);
 	return SHUTDOWN_EVENT_TIMEOUT_MS + slowestStop + 2000;
-}
-
-/** Builds a name -> [configs that depend on it] map from every config's `dependsOn.processes`. */
-function computeDependents(
-	configs: ProcessConfig[],
-): Map<string, ProcessConfig[]> {
-	const dependents = new Map<string, ProcessConfig[]>();
-	for (const config of configs) {
-		for (const dependency of config.dependsOn?.processes ?? []) {
-			const list = dependents.get(dependency) ?? [];
-			list.push(config);
-			dependents.set(dependency, list);
-		}
-	}
-	return dependents;
 }
 
 /**
@@ -125,7 +100,7 @@ function computeDependents(
  * has exited.
  */
 export async function runManager(
-	configs: ProcessConfig[],
+	processes: ProcessConfig[],
 	pidfilePath: string,
 	options: RunManagerOptions = {},
 ): Promise<number> {
@@ -140,19 +115,17 @@ export async function runManager(
 			"braid: options.configPath is required to resolve options.plugins",
 		);
 	}
-	validateProcessNames(configs);
-	validateUniqueNames(configs);
-	validateDependsOn(configs);
-	validateStartAfter(configs);
-	validateAutoStart(configs);
-	validateReadyPattern(configs);
-	for (const config of configs) {
-		if (config.beforeRestart && !(config.watch && config.watch.length > 0)) {
-			throw new Error(
-				`braid: process "${config.name}" sets "beforeRestart" but no "watch" paths - nothing would ever trigger it`,
-			);
-		}
-	}
+	// Checked again here, not just by the CLI: a library caller hands runManager its own configs.
+	const resolved = resolveConfig(
+		{
+			processes,
+			plugins: options.plugins,
+			logs: options.logs,
+			statsPollIntervalMs: options.statsPollIntervalMs,
+		},
+		options.configPath ?? "runManager()",
+	);
+	const configs = resolved.processes;
 	const baseCwd = options.cwd ?? process.cwd();
 	const configsByName = new Map(configs.map((config) => [config.name, config]));
 
@@ -160,36 +133,10 @@ export async function runManager(
 	// of shutdown(), or straight away if startup fails.
 	const runDirectory = runDir(pidfilePath);
 	const claim = runDirectory.claim();
-	const logsDir = options.logs?.dir ?? runDirectory.paths.logs;
+	const logsDir = resolved.logs.dir ?? runDirectory.paths.logs;
 
 	const pidfileWorkers: PidfileWorker[] = [];
-	// Which processes restart when a given one does (its `dependsOn` dependents).
-	const dependentsByTrigger = computeDependents(configs);
-	// Every process some other process `startAfter`s - only these wait on `readyPattern` for their
-	// first start.
-	const startAfterTargets = new Set(
-		configs.flatMap((config) => config.startAfter?.processes ?? []),
-	);
-	// Every config that either declares `startAfter` itself or is named as a target of someone
-	// else's - started via ensureReady() below instead of the plain immediate loop.
-	const startAfterNames = new Set<string>(startAfterTargets);
-	for (const config of configs) {
-		if (config.startAfter?.processes.length) startAfterNames.add(config.name);
-	}
-	// autoStart:false configs never start as part of boot.
-	const manualNames = new Set(
-		configs
-			.filter((config) => config.autoStart === false)
-			.map((config) => config.name),
-	);
-	const immediateConfigs = configs.filter(
-		(config) =>
-			!startAfterNames.has(config.name) && !manualNames.has(config.name),
-	);
-	const orderedConfigs = configs.filter(
-		(config) =>
-			startAfterNames.has(config.name) && !manualNames.has(config.name),
-	);
+	const { graph } = resolved;
 	let shuttingDown = false;
 	let exitCode = 0;
 	// Off until the first pidfile write: a spawn before then is covered by that write itself.
@@ -291,11 +238,11 @@ export async function runManager(
 	const corePluginOptions: Record<string, Record<string, unknown>> = {
 		"core:logger": {
 			dir: logsDir,
-			maxSizeBytes: options.logs?.maxSizeBytes,
+			maxSizeBytes: resolved.logs.maxSizeBytes,
 			colors: Object.fromEntries(
 				configs.map((config) => [config.name, config.color]),
 			),
-			timestamps: options.logs?.timestamps,
+			timestamps: resolved.logs.timestamps,
 		},
 	};
 	let controlPort: number;
@@ -435,7 +382,7 @@ export async function runManager(
 		void pollStats();
 		statsPolls += 1;
 		if (statsPolls % PORTS_EVERY_STATS_POLLS === 0) void pollPorts();
-	}, options.statsPollIntervalMs ?? STATS_POLL_INTERVAL_MS);
+	}, resolved.statsPollIntervalMs);
 
 	function upsertWorkerRecord(name: string, pid: number): void {
 		const startId = currentStartId(pid);
@@ -586,7 +533,7 @@ export async function runManager(
 					{
 						name,
 						color: colorOf.get(name),
-						timestamps: options.logs?.timestamps,
+						timestamps: resolved.logs.timestamps,
 					},
 				),
 			),
@@ -666,7 +613,7 @@ export async function runManager(
 			},
 			emit: (event) => void safeEmit(emitter, event.type, event as never),
 			notify: (notice) => onSlotNotice(config, notice),
-			isStartAfterTarget: startAfterTargets.has(config.name),
+			isStartAfterTarget: graph.startAfterTargets.has(config.name),
 		};
 		slots.set(config.name, createSlot(config, deps));
 	}
@@ -675,8 +622,8 @@ export async function runManager(
 		switch (notice.type) {
 			case "ready":
 				if (!notice.restart) return;
-				for (const dependent of dependentsByTrigger.get(config.name) ?? []) {
-					void slotFor(dependent.name).cascade();
+				for (const dependent of graph.dependents.get(config.name) ?? []) {
+					void slotFor(dependent).cascade();
 				}
 				return;
 			case "crashed":
@@ -770,11 +717,11 @@ export async function runManager(
 		return slotFor(name).start("user");
 	}
 
-	for (const config of immediateConfigs) {
-		void slotFor(config.name).start("boot");
+	for (const name of graph.immediate) {
+		void slotFor(name).start("boot");
 	}
-	for (const config of orderedConfigs) {
-		void ensureReady(config.name, "boot");
+	for (const name of graph.ordered) {
+		void ensureReady(name, "boot");
 	}
 
 	// Deliberately the throwing variant: if the first write fails, the CLI must hear "failed", not

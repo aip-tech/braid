@@ -256,8 +256,41 @@ describe("loadConfig", () => {
 			`const config = { processes: [{ name: "one", command: "node", args: ["${join(FIXTURES, "keep-alive.js").replace(/\\/g, "\\\\")}"] }], logs: { dir: "custom-logs" }, foreground: true };\nexport default config;\n`,
 		);
 		const config = await loadConfig(configPath);
-		expect(config.logs).toEqual({ dir: "custom-logs" });
+		expect(config.logs).toEqual({
+			dir: "custom-logs",
+			maxSizeBytes: 5 * 1024 * 1024,
+			timestamps: false,
+		});
 		expect(config.foreground).toBe(true);
+	});
+
+	it("strips watching before checking, with noWatch, for the array form too", async () => {
+		const configPath = join(tmpDir, "no-watch.config.ts");
+		writeFileSync(
+			configPath,
+			'export default [{ name: "codegen", command: "node", beforeRestart: { command: "x" } }];\n',
+		);
+		vi.spyOn(console, "log").mockImplementation(() => undefined);
+		await expect(loadConfig(configPath)).rejects.toThrow(
+			/sets "beforeRestart" but no "watch" paths/,
+		);
+		const config = await loadConfig(configPath, { noWatch: true });
+		expect(config.processes[0].beforeRestart).toBeUndefined();
+		vi.restoreAllMocks();
+	});
+
+	it("still rejects something that isn't a config at all, with noWatch", async () => {
+		const configPath = join(tmpDir, "not-a-config.config.ts");
+		writeFileSync(configPath, "export default 3;\n");
+		await expect(loadConfig(configPath, { noWatch: true })).rejects.toThrow(
+			/non-empty array or a \{ processes \} object/,
+		);
+		// A new file: a config is imported, and an import of the same path is cached.
+		const arrayPath = join(tmpDir, "not-processes.config.ts");
+		writeFileSync(arrayPath, "export default [3];\n");
+		await expect(loadConfig(arrayPath, { noWatch: true })).rejects.toThrow(
+			/processes\[0\] must be an object/,
+		);
 	});
 
 	it("throws when the object form's processes is missing or empty", async () => {

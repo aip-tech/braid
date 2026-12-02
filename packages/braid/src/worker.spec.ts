@@ -7,8 +7,14 @@ vi.mock("tree-kill", () => ({ default: vi.fn() }));
 
 import { spawn } from "node:child_process";
 import treeKill from "tree-kill";
-import { runWorker } from "./worker.js";
+import { resolveConfig } from "./resolve-config.js";
+import type { ProcessConfig } from "./types.js";
+import { runWorker as runResolvedWorker } from "./worker.js";
 import { APP_CLOSE_WAIT_MS, SIGKILL_EXIT_WAIT_MS } from "./worker-protocol.js";
+
+/** Runs the worker on `config` as braid would hand it over: resolved, defaults filled in. */
+const runWorker = (config: ProcessConfig) =>
+	runResolvedWorker(resolveConfig([config], "test").processes[0]);
 
 type FakeChild = EventEmitter & {
 	pid: number;
