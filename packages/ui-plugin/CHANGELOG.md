@@ -11,6 +11,11 @@ Requires `@aip-tech/braid` 0.11.0 or later.
 
 ### Added
 
+- `open: true` opens the dashboard in your default browser when braid
+  starts (`open` on macOS, `xdg-open` on Linux, `start` on Windows). It's
+  skipped in CI, over SSH, and on Linux with no display. The browser is
+  sent through a short-lived page only you can read, so the dashboard's
+  token never appears in a command line other users could see.
 - A process's configured `url` shows under its name in the table and in
   its detail view, as a link that opens in a new tab. Only `http` and
   `https` addresses become links.
