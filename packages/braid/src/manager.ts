@@ -1,14 +1,5 @@
 import { EventEmitter } from "node:events";
-import {
-	chmodSync,
-	existsSync,
-	mkdirSync,
-	readFileSync,
-	renameSync,
-	rmSync,
-	writeFileSync,
-} from "node:fs";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { createControlServer } from "./control-server.js";
 import { CORE_PLUGINS } from "./core-plugins/index.js";
 import { DEFAULT_STOP_TIMEOUT_MS } from "./defaults.js";
@@ -29,12 +20,9 @@ import {
 	type WorkerSnapshot,
 } from "./plugin-runtime.js";
 import { braidTag, renderLine } from "./prefix.js";
-import {
-	currentStartId,
-	liveRecordedPids,
-	type ProcessRecord,
-} from "./process-identity.js";
+import { currentStartId, isAlive } from "./process-identity.js";
 import { createTreeSampler, type TreeStats } from "./process-stats.js";
+import { runDir } from "./run-dir.js";
 import {
 	createSlot,
 	type Slot,
@@ -43,7 +31,6 @@ import {
 	type SlotSnapshot,
 	type SlotState,
 } from "./slot.js";
-import { acquireStartLock } from "./start-lock.js";
 import { killPid } from "./stop-child.js";
 import type {
 	BraidConfig,
@@ -97,24 +84,6 @@ export type RunManagerOptions = {
 	signal?: AbortSignal;
 };
 
-function readPidfile(pidfilePath: string): Pidfile | undefined {
-	if (!existsSync(pidfilePath)) return undefined;
-	try {
-		return JSON.parse(readFileSync(pidfilePath, "utf8")) as Pidfile;
-	} catch {
-		return undefined;
-	}
-}
-
-function isAlive(pid: number): boolean {
-	try {
-		process.kill(pid, 0);
-		return true;
-	} catch {
-		return false;
-	}
-}
-
 /**
  * The longest a clean `shutdown()` can legitimately take for `configs`: the daemonShutdown event
  * window, plus the slowest single stop (they run in parallel - each worker's own outer budget, or
@@ -132,26 +101,11 @@ function delay(ms: number): Promise<void> {
 	return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-/** Every process a pidfile vouches for - the manager and each worker - as identity records. */
-function pidfileRecords(pidfile: Pidfile): ProcessRecord[] {
-	return [
-		{
-			pid: pidfile.managerPid,
-			startedAt: pidfile.startedAt,
-			startId: pidfile.managerStartId,
-		},
-		...pidfile.workers,
-	];
-}
-
 /** Returns the pidfile's contents, but only if at least one process in it is still the very one
  *  recorded - a pid since reused by something unrelated doesn't count (see process-identity.ts). */
 export function findRunningPidfile(pidfilePath: string): Pidfile | undefined {
-	const pidfile = readPidfile(pidfilePath);
-	if (!pidfile) return undefined;
-	return liveRecordedPids(pidfileRecords(pidfile)).size > 0
-		? pidfile
-		: undefined;
+	const state = runDir(pidfilePath).inspect();
+	return state.kind === "running" ? state.pidfile : undefined;
 }
 
 // How long stopFromPidfile gives a manager to accept POST /api/shutdown before signalling it.
@@ -191,15 +145,6 @@ async function waitUntil(
 	return true;
 }
 
-/** Whether `pidfilePath` still holds the pidfile written by the same run as `pidfile`. */
-function isSamePidfile(pidfilePath: string, pidfile: Pidfile): boolean {
-	const current = readPidfile(pidfilePath);
-	return (
-		current?.managerPid === pidfile.managerPid &&
-		current.controlToken === pidfile.controlToken
-	);
-}
-
 /**
  * Stops everything a pidfile records, and resolves only once it's actually stopped. Returns the
  * names of the processes that were running.
@@ -216,9 +161,11 @@ function isSamePidfile(pidfilePath: string, pidfile: Pidfile): boolean {
  * `braid start` may already have written its own.
  */
 export async function stopFromPidfile(pidfilePath: string): Promise<string[]> {
-	const pidfile = readPidfile(pidfilePath);
-	if (!pidfile) return [];
-	const live = liveRecordedPids(pidfileRecords(pidfile));
+	const dir = runDir(pidfilePath);
+	const state = dir.inspect();
+	if (state.kind !== "running" && state.kind !== "stale") return [];
+	const { pidfile } = state;
+	const live = state.kind === "running" ? state.live : new Set<number>();
 	const liveWorkers = pidfile.workers.filter((worker) => live.has(worker.pid));
 	const inProcess = pidfile.managerPid === process.pid;
 	const managerLive = inProcess || live.has(pidfile.managerPid);
@@ -234,7 +181,7 @@ export async function stopFromPidfile(pidfilePath: string): Promise<string[]> {
 			stoppedInOrder =
 				accepted &&
 				(await waitUntil(
-					() => workersGone() && !isSamePidfile(pidfilePath, pidfile),
+					() => workersGone() && !dir.isCurrent(pidfile),
 					deadline,
 				));
 		} else {
@@ -269,17 +216,17 @@ export async function stopFromPidfile(pidfilePath: string): Promise<string[]> {
 			await killPid(pidfile.managerPid, "SIGKILL");
 		}
 	}
-	if (isSamePidfile(pidfilePath, pidfile)) rmSync(pidfilePath, { force: true });
+	dir.discard(pidfile);
 	return liveWorkers.map((worker) => worker.name);
 }
 
 export function statusFromPidfile(
 	pidfilePath: string,
 ): Array<PidfileWorker & { alive: boolean }> {
-	const pidfile = readPidfile(pidfilePath);
-	if (!pidfile) return [];
-	const live = liveRecordedPids(pidfile.workers);
-	return pidfile.workers.map((worker) => ({
+	const state = runDir(pidfilePath).inspect();
+	if (state.kind !== "running" && state.kind !== "stale") return [];
+	const live = state.kind === "running" ? state.live : new Set<number>();
+	return state.pidfile.workers.map((worker) => ({
 		...worker,
 		alive: live.has(worker.pid),
 	}));
@@ -337,17 +284,11 @@ export async function runManager(
 	const baseCwd = options.cwd ?? process.cwd();
 	const configsByName = new Map(configs.map((config) => [config.name, config]));
 
-	// mode: 0o700, not just the default - the pidfile written into this directory carries the
-	// control-server's bearer token, so another local user on a shared host shouldn't be able to
-	// read it merely by having "execute" on this directory. mkdirSync's mode is a no-op against an
-	// already-existing directory (e.g. one left over from before this was added), so chmodSync
-	// explicitly rather than relying on it having been created with the right mode in the first place.
-	mkdirSync(dirname(pidfilePath), { recursive: true, mode: 0o700 });
-	chmodSync(dirname(pidfilePath), 0o700);
-	// Taken only now - after validation (a bad config never touches it) and once the directory is
-	// sure to exist - and released at the end of shutdown(), or straight away if startup fails.
-	const releaseStartLock = acquireStartLock(dirname(pidfilePath));
-	const logsDir = options.logs?.dir ?? join(dirname(pidfilePath), "logs");
+	// Taken only now - after validation (a bad config never touches it) - and released at the end
+	// of shutdown(), or straight away if startup fails.
+	const runDirectory = runDir(pidfilePath);
+	const claim = runDirectory.claim();
+	const logsDir = options.logs?.dir ?? runDirectory.paths.logs;
 
 	const pidfileWorkers: PidfileWorker[] = [];
 	// Which processes restart when a given one does (its `dependsOn` dependents).
@@ -498,7 +439,7 @@ export async function runManager(
 	} catch (error) {
 		// Nothing has forked yet: undo just the lock and the server, so a later start (or, in
 		// process, the next runManager) isn't blocked by a manager that never got going.
-		releaseStartLock();
+		claim.release();
 		await controlServer.close().catch(() => {});
 		throw error;
 	}
@@ -602,7 +543,7 @@ export async function runManager(
 	const managerStartId = currentStartId(process.pid);
 
 	function writePidfile(): void {
-		const pidfile: Pidfile = {
+		claim.publish({
 			managerPid: process.pid,
 			startedAt: managerStartedAt,
 			workers: pidfileWorkers,
@@ -610,26 +551,7 @@ export async function runManager(
 			controlToken: controlServer.token,
 			managerStartId,
 			shutdownTimeoutMs: shutdownBudgetMs(configs),
-		};
-		// Written to a temp file and renamed into place, so a concurrent reader (`braid status`, a
-		// second `start`) never sees half a file. The temp file is created 0600 from the start, since
-		// it carries the control token; chmod covers a umask that stripped more than that.
-		const tmpPath = `${pidfilePath}.${process.pid}.tmp`;
-		writeFileSync(tmpPath, JSON.stringify(pidfile, null, 2), { mode: 0o600 });
-		chmodSync(tmpPath, 0o600);
-		renameSync(tmpPath, pidfilePath);
-	}
-
-	/** Removes the pidfile, but only if it's still this run's - a `braid stop && braid start` may
-	 *  already have replaced it with a new daemon's by the time this one finishes shutting down. */
-	function removePidfileIfOwned(): void {
-		const current = readPidfile(pidfilePath);
-		if (
-			current?.managerPid === process.pid &&
-			current.controlToken === controlServer.token
-		) {
-			rmSync(pidfilePath, { force: true });
-		}
+		});
 	}
 
 	const onSignal = (): void => {
@@ -691,8 +613,7 @@ export async function runManager(
 		]);
 		clearTimeout(stoppedEventTimer);
 		await controlServer.close();
-		removePidfileIfOwned();
-		releaseStartLock();
+		claim.release();
 		process.off("SIGINT", onSignal);
 		process.off("SIGTERM", onSignal);
 		resolveExitPromise(exitCode);

@@ -21,6 +21,7 @@ import {
 	stopFromPidfile,
 } from "./manager.js";
 import { sourceExecArgv } from "./module-path.js";
+import { runDir } from "./run-dir.js";
 import type { Pidfile, ProcessConfig } from "./types.js";
 
 // Wraps the real process-tree sampler so a test can delay its result (a slow `ps`, to land the
@@ -63,6 +64,15 @@ vi.mock("./process-stats.js", async (importOriginal) => {
 });
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
+/** The run's pidfile, read through the run directory - live or stale, it must be there. */
+function pidfileAt(pidfilePath: string): Pidfile {
+	const state = runDir(pidfilePath).inspect();
+	if (state.kind !== "running" && state.kind !== "stale") {
+		throw new Error(`no pidfile at ${pidfilePath} (${state.kind})`);
+	}
+	return state.pidfile;
+}
+
 const FIXTURES = join(__dirname, "__fixtures__");
 
 function isPidAlive(pid: number): boolean {
@@ -112,9 +122,11 @@ async function waitFor(
  * hard backstop against a leaked real OS process outliving the test that spawned it.
  */
 async function forceStopFromPidfile(pidfilePath: string): Promise<void> {
-	const pidfile = existsSync(pidfilePath)
-		? (JSON.parse(readFileSync(pidfilePath, "utf8")) as Pidfile)
-		: undefined;
+	const state = runDir(pidfilePath).inspect();
+	const pidfile =
+		state.kind === "running" || state.kind === "stale"
+			? state.pidfile
+			: undefined;
 	await stopFromPidfile(pidfilePath);
 	if (!pidfile) return;
 	// Never this test process itself - an in-process runManager records it as the manager.
@@ -246,7 +258,7 @@ function pidfileWorker(
 	pidfilePath: string,
 	name: string,
 ): { name: string; pid: number } | undefined {
-	const pidfile = JSON.parse(readFileSync(pidfilePath, "utf8"));
+	const pidfile = pidfileAt(pidfilePath);
 	return pidfile.workers.find(
 		(worker: { name: string }) => worker.name === name,
 	);
@@ -298,7 +310,7 @@ describe("runManager", () => {
 		const managerPromise = runManager(configs, pidfilePath);
 
 		await waitFor(() => existsSync(pidfilePath));
-		const pidfile = JSON.parse(readFileSync(pidfilePath, "utf8"));
+		const pidfile = pidfileAt(pidfilePath);
 		expect(pidfile.workers).toHaveLength(2);
 		expect(pidfile.workers.map((w: { name: string }) => w.name).sort()).toEqual(
 			["one", "two"],
@@ -747,7 +759,7 @@ describe("runManager plugin support", () => {
 		const managerPromise = runManager(configs, pidfilePath);
 
 		await waitFor(() => existsSync(pidfilePath));
-		const pidfile = JSON.parse(readFileSync(pidfilePath, "utf8"));
+		const pidfile = pidfileAt(pidfilePath);
 		expect(typeof pidfile.controlPort).toBe("number");
 		expect(typeof pidfile.controlToken).toBe("string");
 		expect(pidfile.controlToken.length).toBeGreaterThan(0);
@@ -779,7 +791,7 @@ describe("runManager plugin support", () => {
 		});
 
 		await waitFor(() => existsSync(pidfilePath));
-		const pidfile = JSON.parse(readFileSync(pidfilePath, "utf8"));
+		const pidfile = pidfileAt(pidfilePath);
 		await waitFor(() =>
 			pidfile.workers.every((w: { pid: number }) => isPidAlive(w.pid)),
 		);
@@ -834,7 +846,7 @@ describe("runManager plugin support", () => {
 		});
 
 		await waitFor(() => existsSync(pidfilePath));
-		const pidfile = JSON.parse(readFileSync(pidfilePath, "utf8"));
+		const pidfile = pidfileAt(pidfilePath);
 		await waitFor(() =>
 			pidfile.workers.every((w: { pid: number }) => isPidAlive(w.pid)),
 		);
@@ -945,7 +957,7 @@ describe("runManager plugin support", () => {
 		});
 
 		await waitFor(() => existsSync(pidfilePath));
-		const pidfile = JSON.parse(readFileSync(pidfilePath, "utf8"));
+		const pidfile = pidfileAt(pidfilePath);
 		await waitFor(() =>
 			pidfile.workers.every((w: { pid: number }) => isPidAlive(w.pid)),
 		);
@@ -990,7 +1002,7 @@ describe("runManager plugin support", () => {
 		const managerPromise = runManager(configs, pidfilePath);
 
 		await waitFor(() => existsSync(pidfilePath));
-		const pidfile = JSON.parse(readFileSync(pidfilePath, "utf8"));
+		const pidfile = pidfileAt(pidfilePath);
 		await waitFor(() =>
 			pidfile.workers.every((w: { pid: number }) => isPidAlive(w.pid)),
 		);
@@ -1035,7 +1047,7 @@ describe("runManager plugin support", () => {
 		const managerPromise = runManager(configs, pidfilePath);
 
 		await waitFor(() => existsSync(pidfilePath));
-		const pidfile = JSON.parse(readFileSync(pidfilePath, "utf8"));
+		const pidfile = pidfileAt(pidfilePath);
 		await waitFor(() =>
 			["solo", "bare"].every((name) => {
 				const worker = pidfile.workers.find(
@@ -1104,7 +1116,7 @@ describe("runManager plugin support", () => {
 		// it could still be started - see the identical situation/comment on the autoStart describe
 		// block's "never forks an autoStart: false process at boot" test. Starting it first lets the
 		// normal all-workers-exited shutdown cascade fire once stopFromPidfile runs.
-		const pidfile = JSON.parse(readFileSync(pidfilePath, "utf8"));
+		const pidfile = pidfileAt(pidfilePath);
 		await fetch(
 			`http://127.0.0.1:${pidfile.controlPort}/api/processes/start?name=idle`,
 			{
@@ -1129,7 +1141,7 @@ describe("runManager plugin support", () => {
 
 		try {
 			await waitFor(() => existsSync(pidfilePath));
-			const pidfile = JSON.parse(readFileSync(pidfilePath, "utf8"));
+			const pidfile = pidfileAt(pidfilePath);
 			await waitFor(() =>
 				pidfile.workers.every((w: { pid: number }) => isPidAlive(w.pid)),
 			);
@@ -1199,7 +1211,7 @@ describe("runManager plugin support", () => {
 		});
 
 		await waitFor(() => existsSync(pidfilePath));
-		const pidfile = JSON.parse(readFileSync(pidfilePath, "utf8"));
+		const pidfile = pidfileAt(pidfilePath);
 
 		const res = await fetchWithToken(pidfile, "/ok");
 		expect(res.status).toBe(200);
@@ -1232,7 +1244,7 @@ describe("runManager plugin support", () => {
 		});
 
 		await waitFor(() => existsSync(pidfilePath));
-		const pidfile = JSON.parse(readFileSync(pidfilePath, "utf8"));
+		const pidfile = pidfileAt(pidfilePath);
 
 		await waitFor(() =>
 			pidfile.workers.every((w: { pid: number }) => isPidAlive(w.pid)),
@@ -1303,7 +1315,7 @@ describe("runManager manual process control", () => {
 		const configs = [keepAliveConfig("one"), keepAliveConfig("two")];
 		const managerPromise = runManager(configs, pidfilePath);
 		await waitFor(() => existsSync(pidfilePath));
-		const pidfile = JSON.parse(readFileSync(pidfilePath, "utf8"));
+		const pidfile = pidfileAt(pidfilePath);
 		await waitFor(() =>
 			pidfile.workers.every((w: { pid: number }) => isPidAlive(w.pid)),
 		);
@@ -1331,7 +1343,7 @@ describe("runManager manual process control", () => {
 		const configs = [keepAliveConfig("solo")];
 		const managerPromise = runManager(configs, pidfilePath);
 		await waitFor(() => existsSync(pidfilePath));
-		const pidfile = JSON.parse(readFileSync(pidfilePath, "utf8"));
+		const pidfile = pidfileAt(pidfilePath);
 		await waitFor(() =>
 			pidfile.workers.every((w: { pid: number }) => isPidAlive(w.pid)),
 		);
@@ -1357,7 +1369,7 @@ describe("runManager manual process control", () => {
 			const solo = pidfileWorker(pidfilePath, "solo");
 			return solo !== undefined && isPidAlive(solo.pid);
 		});
-		const pidfile = JSON.parse(readFileSync(pidfilePath, "utf8"));
+		const pidfile = pidfileAt(pidfilePath);
 		const before = pidfileWorker(pidfilePath, "solo")?.pid;
 
 		expect((await postAction(pidfile, "restart", "solo")).status).toBe(200);
@@ -1381,7 +1393,7 @@ describe("runManager manual process control", () => {
 			const client = pidfileWorker(pidfilePath, "client");
 			return client !== undefined && isPidAlive(client.pid);
 		});
-		const pidfile = JSON.parse(readFileSync(pidfilePath, "utf8"));
+		const pidfile = pidfileAt(pidfilePath);
 		const clientBefore = pidfileWorker(pidfilePath, "client")?.pid;
 
 		expect((await postAction(pidfile, "restart", "api")).status).toBe(200);
@@ -1405,7 +1417,7 @@ describe("runManager manual process control", () => {
 		await waitFor(() =>
 			isPidAlive(pidfileWorker(pidfilePath, "solo")?.pid as number),
 		);
-		const pidfile = JSON.parse(readFileSync(pidfilePath, "utf8"));
+		const pidfile = pidfileAt(pidfilePath);
 
 		expect((await postAction(pidfile, "stop", "solo")).status).toBe(200);
 		await waitFor(
@@ -1425,7 +1437,7 @@ describe("runManager manual process control", () => {
 		const configs = [keepAliveConfig("solo")];
 		const managerPromise = runManager(configs, pidfilePath);
 		await waitFor(() => existsSync(pidfilePath));
-		const pidfile = JSON.parse(readFileSync(pidfilePath, "utf8"));
+		const pidfile = pidfileAt(pidfilePath);
 
 		expect((await postAction(pidfile, "stop", "ghost")).status).toBe(404);
 		expect((await postAction(pidfile, "restart", "ghost")).status).toBe(404);
@@ -2053,7 +2065,7 @@ describe("runManager autoStart", () => {
 		await new Promise((resolve) => setTimeout(resolve, 300));
 		expect(pidfileWorker(pidfilePath, "cron")).toBeUndefined();
 
-		const pidfile = JSON.parse(readFileSync(pidfilePath, "utf8"));
+		const pidfile = pidfileAt(pidfilePath);
 		const status = await fetchStatus(pidfile);
 		const cron = status.find((s) => s.name === "cron");
 		expect(cron).toEqual({
@@ -2086,7 +2098,7 @@ describe("runManager autoStart", () => {
 		const managerPromise = runManager(configs, pidfilePath);
 
 		await waitFor(() => existsSync(pidfilePath));
-		const pidfile = JSON.parse(readFileSync(pidfilePath, "utf8"));
+		const pidfile = pidfileAt(pidfilePath);
 		// Give shutdownIfEveryWorkerIsDone a moment to (wrongly) fire once "oneshot" exits, if it
 		// were going to - "cron" never having forked at all must not look like "everyone's done".
 		await new Promise((resolve) => setTimeout(resolve, 500));
@@ -2108,7 +2120,7 @@ describe("runManager autoStart", () => {
 		const managerPromise = runManager(configs, pidfilePath);
 
 		await waitFor(() => existsSync(pidfilePath));
-		const pidfile = JSON.parse(readFileSync(pidfilePath, "utf8"));
+		const pidfile = pidfileAt(pidfilePath);
 
 		expect((await postAction(pidfile, "start", "cron")).status).toBe(200);
 		await waitFor(() => {
@@ -2125,7 +2137,7 @@ describe("runManager autoStart", () => {
 		const managerPromise = runManager(configs, pidfilePath);
 
 		await waitFor(() => existsSync(pidfilePath));
-		const pidfile = JSON.parse(readFileSync(pidfilePath, "utf8"));
+		const pidfile = pidfileAt(pidfilePath);
 		expect((await postAction(pidfile, "start", "missing")).status).toBe(404);
 
 		await stopFromPidfile(pidfilePath);
@@ -2141,7 +2153,7 @@ describe("runManager autoStart", () => {
 		const managerPromise = runManager(configs, pidfilePath);
 
 		await waitFor(() => existsSync(pidfilePath));
-		const pidfile = JSON.parse(readFileSync(pidfilePath, "utf8"));
+		const pidfile = pidfileAt(pidfilePath);
 		const startedAt = Date.now();
 		expect((await postAction(pidfile, "start", "cron")).status).toBe(200);
 
@@ -2171,7 +2183,7 @@ describe("runManager autoStart", () => {
 			return dependent !== undefined && isPidAlive(dependent.pid);
 		});
 		const dependentBefore = pidfileWorker(pidfilePath, "dependent")?.pid;
-		const pidfile = JSON.parse(readFileSync(pidfilePath, "utf8"));
+		const pidfile = pidfileAt(pidfilePath);
 
 		expect((await postAction(pidfile, "start", "cron")).status).toBe(200);
 		await waitFor(() => {
@@ -2693,7 +2705,7 @@ describe("runManager: signal option and pidfile write failures", () => {
 			const stderr = vi.spyOn(process.stderr, "write");
 			const managerPromise = runManager([keepAlive("solo")], pidfilePath);
 			await waitFor(() => existsSync(pidfilePath));
-			const pidfile = JSON.parse(readFileSync(pidfilePath, "utf8")) as Pidfile;
+			const pidfile = pidfileAt(pidfilePath);
 			const restart = () =>
 				fetch(
 					`http://127.0.0.1:${pidfile.controlPort}/api/processes/restart?name=solo`,
@@ -2851,7 +2863,7 @@ describe("stopFromPidfile", () => {
 		// Well past the old stack's own stop budget: had it still been tearing down, it would have
 		// deleted this pidfile by now.
 		await new Promise((resolve) => setTimeout(resolve, 2500));
-		const pidfile = JSON.parse(readFileSync(pidfilePath, "utf8")) as Pidfile;
+		const pidfile = pidfileAt(pidfilePath);
 		expect(pidfile.managerPid).toBe(second.manager.pid);
 		expect(findRunningPidfile(pidfilePath)).toBeDefined();
 	}, 30000);
@@ -3045,14 +3057,14 @@ describe("stopFromPidfile", () => {
 		);
 		await waitFor(() => existsSync(pidfilePath));
 		const replaced = {
-			...(JSON.parse(readFileSync(pidfilePath, "utf8")) as Pidfile),
+			...pidfileAt(pidfilePath),
 			controlToken: "a-newer-run",
 		};
 		writeFileSync(pidfilePath, JSON.stringify(replaced));
 
 		controller.abort();
 		await managerPromise;
-		expect(JSON.parse(readFileSync(pidfilePath, "utf8"))).toEqual(replaced);
+		expect(pidfileAt(pidfilePath)).toEqual(replaced);
 		rmSync(pidfilePath);
 	}, 15000);
 });
@@ -3137,7 +3149,7 @@ describe("restarting a process that hasn't had its first spawn yet", () => {
 		];
 		const managerPromise = runManager(configs, pidfilePath);
 		await waitFor(() => existsSync(pidfilePath));
-		const pidfile = JSON.parse(readFileSync(pidfilePath, "utf8")) as Pidfile;
+		const pidfile = pidfileAt(pidfilePath);
 
 		// "web" is still waiting on "api"'s readyPattern.
 		const response = await fetch(
@@ -3197,7 +3209,7 @@ describe("process stats", () => {
 				{ statsPollIntervalMs: 250 },
 			);
 			await waitFor(() => existsSync(pidfilePath));
-			const pidfile = JSON.parse(readFileSync(pidfilePath, "utf8")) as Pidfile;
+			const pidfile = pidfileAt(pidfilePath);
 			const logPath = join(dirname(pidfilePath), "logs", "load.log");
 			// The child logs once it holds all its memory.
 			await waitFor(
@@ -3385,7 +3397,7 @@ describe("stack policy over process slots", () => {
 	}
 
 	async function act(action: "stop" | "start" | "restart", name: string) {
-		const pidfile = JSON.parse(readFileSync(pidfilePath, "utf8")) as Pidfile;
+		const pidfile = pidfileAt(pidfilePath);
 		return fetch(
 			`http://127.0.0.1:${pidfile.controlPort}/api/processes/${action}?name=${name}`,
 			{

@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-// The takeover races in start-lock.ts depend on another starter acting in the gap between two
+// The takeover races in start-lock.ts (the run directory's lock, claimed here through runDir) depend on another starter acting in the gap between two
 // filesystem calls - not something two real processes can be made to hit on cue. These hooks run
 // a stand-in for that other starter at exactly that point, around the real fs calls.
 const hooks = vi.hoisted(() => ({
@@ -28,7 +28,11 @@ vi.mock("node:fs", async (importOriginal) => {
 	};
 });
 
-const { acquireStartLock } = await import("./start-lock.js");
+const { runDir } = await import("./run-dir.js");
+const acquireStartLock = (dir: string) => {
+	const claim = runDir(join(dir, "run.json")).claim();
+	return () => claim.release();
+};
 
 describe("start lock takeover races", () => {
 	let dir: string;

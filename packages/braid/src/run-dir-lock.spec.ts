@@ -10,9 +10,17 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { acquireStartLock, findLiveStartLock } from "./start-lock.js";
+import { runDir } from "./run-dir.js";
 
-describe("start lock", () => {
+// The start lock, through the run directory's interface: a held claim shows up as "starting" until
+// a pidfile is published.
+const claimIn = (dir: string) => runDir(join(dir, "run.json")).claim();
+function holderIn(dir: string) {
+	const state = runDir(join(dir, "run.json")).inspect();
+	return state.kind === "starting" ? state.holder : undefined;
+}
+
+describe("run directory start lock", () => {
 	let dir: string;
 	const lockPath = () => join(dir, "start.lock");
 
@@ -28,24 +36,24 @@ describe("start lock", () => {
 	const deadPid = () => spawnSync(process.execPath, ["-e", "0"]).pid;
 
 	it("takes the lock, refuses a second taker while it's held, and only its own release removes it", () => {
-		const release = acquireStartLock(dir);
-		expect(findLiveStartLock(dir)?.pid).toBe(process.pid);
-		expect(() => acquireStartLock(dir)).toThrow(
+		const claim = claimIn(dir);
+		expect(holderIn(dir)?.pid).toBe(process.pid);
+		expect(() => claimIn(dir)).toThrow(
 			`braid already running or starting (pid ${process.pid}).`,
 		);
 
-		release();
+		claim.release();
 		expect(existsSync(lockPath())).toBe(false);
-		expect(findLiveStartLock(dir)).toBeUndefined();
+		expect(holderIn(dir)).toBeUndefined();
 		// No temp files left behind, held or not.
 		expect(readdirSync(dir)).toEqual([]);
 	});
 
 	it("doesn't remove a lock that's since been taken over by someone else", () => {
-		const release = acquireStartLock(dir);
+		const claim = claimIn(dir);
 		const other = JSON.stringify({ pid: 1, startedAt: "x" });
 		writeFileSync(lockPath(), other);
-		release();
+		claim.release();
 		expect(readFileSync(lockPath(), "utf8")).toBe(other);
 	});
 
@@ -54,12 +62,12 @@ describe("start lock", () => {
 			lockPath(),
 			JSON.stringify({ pid: deadPid(), startedAt: new Date().toISOString() }),
 		);
-		acquireStartLock(dir)();
+		claimIn(dir).release();
 
 		writeFileSync(lockPath(), "not json");
-		acquireStartLock(dir)();
+		claimIn(dir).release();
 		writeFileSync(lockPath(), JSON.stringify({ startedAt: "no pid" }));
-		acquireStartLock(dir)();
+		claimIn(dir).release();
 		expect(readdirSync(dir)).toEqual([]);
 	});
 
@@ -77,8 +85,8 @@ describe("start lock", () => {
 					startedAt: new Date(Date.now() - 3600_000).toISOString(),
 				}),
 			);
-			expect(findLiveStartLock(dir)).toBeUndefined();
-			acquireStartLock(dir)();
+			expect(holderIn(dir)).toBeUndefined();
+			claimIn(dir).release();
 		} finally {
 			stray.kill();
 		}
@@ -87,7 +95,7 @@ describe("start lock", () => {
 	it("lets exactly one of several racing starters win", () => {
 		const results = [0, 1, 2].map(() => {
 			try {
-				return acquireStartLock(dir);
+				return claimIn(dir);
 			} catch {
 				return undefined;
 			}
