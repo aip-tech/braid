@@ -154,29 +154,6 @@ export type ProcessConfig = {
 	url?: string;
 };
 
-/** `source` tags braid's own worker->manager IPC protocol, distinct from any other message shape. */
-export type WorkerStatusMessage =
-	| {
-			/** Sent once the app has spawned, carrying its pid - also its process group id, since the
-			 *  worker spawns it detached. Lets the daemon clean up an app whose worker died without
-			 *  getting the chance to (e.g. SIGKILLed). */
-			source: "braid-worker";
-			type: "app";
-			pid: number;
-	  }
-	| {
-			/** Sent once per worker, when its app run is over and its last output has been written -
-			 *  the worker exits straight after. A worker that dies without sending this died abruptly. */
-			source: "braid-worker";
-			type: "exit";
-			code: number | null;
-			signal: NodeJS.Signals | null;
-			/** Set when the app couldn't be spawned at all. */
-			spawnError?: string;
-			/** Set when the worker stopped the app because it was itself sent SIGTERM/SIGINT. */
-			stoppedBySignal?: boolean;
-	  };
-
 export type PidfileWorker = {
 	name: string;
 	pid: number;

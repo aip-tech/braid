@@ -2592,17 +2592,17 @@ describe("unexpected deaths: braid's own wrapper processes", () => {
 
 describe("shutdownBudgetMs", () => {
 	it("covers the daemonShutdown window, the slowest single stop, and a margin", () => {
-		// 2000 (event window) + max(5000 hook default, 9000+2000 worker budget) + 2000
+		// 2000 (event window) + max(5000 hook default, 9000+3500 worker budget) + 2000
 		expect(
 			shutdownBudgetMs([
 				{ name: "a", command: "node" },
 				{ name: "b", command: "node", stopTimeoutMs: 9000 },
 			]),
-		).toBe(2000 + 11_000 + 2000);
-		// With only fast configs, a hook child's default 5000 still sets the floor... except every
-		// worker's own budget already includes its 2000 grace over the 5000 default.
+		).toBe(2000 + 12_500 + 2000);
+		// A worker's budget is its stopTimeoutMs (5000 by default) plus 3500 for its SIGKILL wait,
+		// pipe wait and report, so any worker outlasts the 5000 a hook child gets.
 		expect(shutdownBudgetMs([{ name: "a", command: "node" }])).toBe(
-			2000 + 7000 + 2000,
+			2000 + 8500 + 2000,
 		);
 		expect(shutdownBudgetMs([])).toBe(2000 + 5000 + 2000);
 	});
@@ -3401,8 +3401,11 @@ describe("stack policy over process slots", () => {
 		expect(starts(webStarts)).toBe(0);
 
 		expect((await act("start", "api")).status).toBe(200);
-		await waitFor(() => starts(webStarts) === 1, { timeoutMs: 8000 });
-		expect(starts(apiStarts)).toBe(1);
+		// api has no readyPattern, so web spawns as soon as api has - either app can record its start
+		// first.
+		await waitFor(() => starts(apiStarts) === 1 && starts(webStarts) === 1, {
+			timeoutMs: 8000,
+		});
 
 		await stopFromPidfile(pidfilePath);
 		expect(await managerPromise).toBe(0);

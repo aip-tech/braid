@@ -44,7 +44,7 @@ import {
 	type SlotState,
 } from "./slot.js";
 import { acquireStartLock } from "./start-lock.js";
-import { killPid, workerStopTimeoutMs } from "./stop-child.js";
+import { killPid } from "./stop-child.js";
 import type {
 	BraidConfig,
 	Pidfile,
@@ -55,6 +55,7 @@ import type {
 } from "./types.js";
 import { watchProcess } from "./watcher.js";
 import { createWorkerSpawner } from "./worker-channel.js";
+import { workerStopTimeoutMs } from "./worker-protocol.js";
 
 // How long shutdown() waits for daemonShutdown (and later daemonStopped) listeners before
 // proceeding regardless.

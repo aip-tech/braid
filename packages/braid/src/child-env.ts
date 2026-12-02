@@ -1,3 +1,5 @@
+import { WORKER_CONFIG_ENV, WORKER_TIMESTAMPS_ENV } from "./worker-protocol.js";
+
 /**
  * Environment variables braid uses only to talk to its own processes - the daemon flag, a worker's
  * own config, the timestamps setting - never meant for anything they in turn spawn. A fixed list
@@ -8,8 +10,8 @@
 export const INTERNAL_ENV_KEYS = [
 	"BRAID_DAEMON",
 	"BRAID_DAEMON_INPUT",
-	"BRAID_CONFIG",
-	"BRAID_LOG_TIMESTAMPS",
+	WORKER_CONFIG_ENV,
+	WORKER_TIMESTAMPS_ENV,
 ] as const;
 
 /** `base` overlaid with `extra`, minus braid's internal variables - the environment for anything

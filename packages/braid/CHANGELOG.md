@@ -23,6 +23,9 @@ them, and several races between them are gone.
 - **`stopProcess` no longer answers `"busy"` during a restart:** the stop
   wins and cancels the restart. `"busy"` now means the process is
   already stopping or the stack is shutting down.
+- **`WorkerStatusMessage` is no longer exported.** It described the
+  internal messages between the daemon and its wrapper processes, which
+  are not part of the plugin API.
 
 ### Changed
 
@@ -56,6 +59,10 @@ them, and several races between them are gone.
   changes.
 - The logger rotates a process's log on every restart, not only on
   watch-triggered ones.
+- Stopping an app that ignores SIGTERM and is slow to die after SIGKILL
+  no longer risks braid killing its wrapper process just as it reports
+  the exit, which made the stop look like a crash. The daemon now waits
+  up to `stopTimeoutMs` plus 3.5 seconds for the wrapper, up from 2.
 
 ## [0.10.0] - 2026-10-22
 

@@ -2,14 +2,6 @@ import type { ChildProcess } from "node:child_process";
 import treeKill from "tree-kill";
 import { DEFAULT_STOP_TIMEOUT_MS } from "./defaults.js";
 import { braidTag } from "./prefix.js";
-import type { ProcessConfig } from "./types.js";
-
-// A worker fork now escalates a stubborn inner app to SIGKILL internally, within its own
-// stopTimeoutMs-bounded SIGTERM handler (worker.ts) - stopChild's own outer timeout for a worker
-// fork (as opposed to a single-process hook child, which has no such inner delay to accommodate)
-// needs real margin above that inner budget, or it fires and does the real work first on every
-// call, defeating the point of the inner handler existing at all. See workerStopTimeoutMs.
-export const WORKER_STOP_GRACE_MS = 2000;
 
 export function killPid(
 	pid: number,
@@ -71,13 +63,4 @@ export async function stopChild(
 		await killPid(child.pid, "SIGKILL");
 		await exited;
 	}
-}
-
-/** `stopChild`'s own outer timeout when `child` is a worker fork (as opposed to a single-process
- *  hook child) - see WORKER_STOP_GRACE_MS for why this needs a margin over the plain
- *  `stopTimeoutMs` a worker's own internal SIGTERM handler uses for the same config. */
-export function workerStopTimeoutMs(config: ProcessConfig | undefined): number {
-	return (
-		(config?.stopTimeoutMs ?? DEFAULT_STOP_TIMEOUT_MS) + WORKER_STOP_GRACE_MS
-	);
 }
