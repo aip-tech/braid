@@ -3,13 +3,11 @@ import { type ChildProcess, fork } from "node:child_process";
 import {
 	closeSync,
 	existsSync,
-	mkdirSync,
 	openSync,
 	readFileSync,
 	realpathSync,
-	renameSync,
 } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { installFatalHandlers } from "./fatal-handlers.js";
 import {
@@ -21,7 +19,7 @@ import {
 } from "./manager.js";
 import { siblingModulePath, sourceExecArgv } from "./module-path.js";
 import { braidTag } from "./prefix.js";
-import { findLiveStartLock } from "./start-lock.js";
+import { runDir } from "./run-dir.js";
 import type {
 	BraidConfig,
 	DaemonHandshakeMessage,
@@ -317,15 +315,9 @@ export async function startDaemon(
 	pidfilePath: string,
 	cwd: string,
 ): Promise<DaemonStartOutcome> {
-	const braidDir = dirname(pidfilePath);
-	// mode: 0o700 - this directory ends up holding the pidfile's control-server bearer token (see
-	// manager.ts's own matching mkdirSync/chmodSync), and this is the first thing to create it in
-	// the real (daemonized) `braid start` path, ahead of the daemon process itself even forking.
-	mkdirSync(braidDir, { recursive: true, mode: 0o700 });
-	const daemonLogPath = join(braidDir, "daemon.log");
-	if (existsSync(daemonLogPath)) {
-		renameSync(daemonLogPath, `${daemonLogPath}.1`);
-	}
+	// The first thing to create the run directory in a daemonized `braid start`, ahead of the
+	// daemon process itself even forking.
+	const daemonLogPath = runDir(pidfilePath).rotateDaemonLog();
 	const daemonLogFd = openSync(daemonLogPath, "a", 0o600);
 
 	const daemonInput: DaemonInput = {
@@ -701,19 +693,18 @@ async function runStartCommand({
 		console.log(ok ? `Started: ${processName}` : `${braidTag()} ${message}`);
 		return ok ? 0 : 1;
 	}
-	const alreadyRunning = findRunningPidfile(pidfilePath);
-	if (alreadyRunning) {
+	// Checked before anything else touches .braid - startDaemon rotates daemon.log, which would
+	// otherwise yank the live log out from under a daemon that's still booting.
+	const here = runDir(pidfilePath).inspect();
+	if (here.kind === "running") {
 		console.error(
-			`braid already running (pid ${alreadyRunning.managerPid}). Run "stop" first, or delete ${pidfilePath} if that's stale.`,
+			`braid already running (pid ${here.pidfile.managerPid}). Run "stop" first, or delete ${pidfilePath} if that's stale.`,
 		);
 		return 1;
 	}
-	// Checked before anything else touches .braid - startDaemon rotates daemon.log, which would
-	// otherwise yank the live log out from under a daemon that's still booting.
-	const starting = findLiveStartLock(dirname(pidfilePath));
-	if (starting) {
+	if (here.kind === "starting") {
 		console.error(
-			`braid is already starting (pid ${starting.pid}). Run "stop" first if that's unexpected.`,
+			`braid is already starting (pid ${here.holder.pid}). Run "stop" first if that's unexpected.`,
 		);
 		return 1;
 	}
