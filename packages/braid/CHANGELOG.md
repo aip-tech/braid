@@ -5,13 +5,18 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); this
 project is pre-1.0, so backwards-incompatible changes can land in a minor
 version bump.
 
-## [Unreleased]
+## [0.11.0] - 2026-12-02
 
 Every way a process restarts (a manual restart, a `dependsOn` cascade, a
 file change, `autoRestart`) now goes through one place in the daemon, and
 each restart starts a fresh wrapper process for the new run. Restarts,
 stops and the hooks around them now behave the same whichever started
 them, and several races between them are gone.
+
+Also in this release: braid checks every config field when it loads the
+config, finds the ports each app listens on, gives plugins each log line
+separately as `processLine`, and numbers log lines so a follow can
+resume exactly where it left off.
 
 ### Upgrading from 0.10
 

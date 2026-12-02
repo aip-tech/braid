@@ -50,6 +50,13 @@ export default defineConfig({
 						Each process needs a unique <code>name</code> and a <code>command</code>.
 						Its <code>env</code> is visible to that process only.
 					</p>
+					<p>
+						braid checks the whole config before starting anything. A field of the
+						wrong type, an unknown process named in <code>dependsOn</code> or
+						<code>startAfter</code>, or a loop between them stops <code>braid start</code>
+						with a message naming the file, the process and the field:
+					</p>
+					<pre><code class="nohighlight">braid config at ./braid.config.ts: process "api": "stopTimeoutMs" must be a number of 0 or more</code></pre>
 
 					<h2 id="restarting-on-changes">Restarting on file changes</h2>
 					<p>

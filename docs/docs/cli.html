@@ -99,7 +99,8 @@ braid logs --json          # one JSON object per line</code></pre>
 					<p>
 						Stops and starts one process, then runs its <code>onRestart</code> hook and
 						restarts anything that <code>dependsOn</code> it, exactly as a file change
-						would.
+						would. <code>start</code>, <code>stop</code> and <code>restart</code> for one
+						process give up after 60 seconds if the daemon doesn't answer.
 					</p>
 
 					<h2 id="stop">braid stop</h2>
