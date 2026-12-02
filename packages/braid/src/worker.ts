@@ -2,7 +2,6 @@ import { spawn } from "node:child_process";
 import treeKill from "tree-kill";
 import { childEnv } from "./child-env.js";
 import { DEFAULT_STOP_TIMEOUT_MS } from "./defaults.js";
-import { linePrefixer } from "./prefix.js";
 import type { ProcessConfig } from "./types.js";
 import {
 	APP_CLOSE_WAIT_MS,
@@ -37,29 +36,18 @@ export type WorkerHandle = {
 	fatal(error: unknown): void;
 };
 
-export function runWorker(
-	config: ProcessConfig,
-	timestamps = false,
-): WorkerHandle {
+export function runWorker(config: ProcessConfig): WorkerHandle {
 	// Cleared once the daemon is gone (see the "disconnect" handler below): stdout/stderr are
 	// pipes to it, so every write after that point could only fail.
 	let outputOpen = true;
-	const stdoutPrefixer = linePrefixer(
-		(line) => {
-			if (outputOpen) process.stdout.write(line);
-		},
-		config.name,
-		config.color,
-		timestamps,
-	);
-	const stderrPrefixer = linePrefixer(
-		(line) => {
-			if (outputOpen) process.stderr.write(line);
-		},
-		config.name,
-		config.color,
-		timestamps,
-	);
+	// The app's output goes to the daemon exactly as the app wrote it - the daemon splits it into
+	// lines and decorates it (see worker-channel.ts).
+	const forward = (stream: NodeJS.WriteStream) => (chunk: Buffer) => {
+		if (outputOpen) stream.write(chunk);
+	};
+	/** One of this worker's own messages about the run, for the process's log. */
+	const notice = (text: string, onSent: () => void = () => {}) =>
+		sendStatus({ type: "notice", text: `braid: ${text}` }, onSent);
 	// stdout/stderr are pipes to the daemon. If it dies, the next write fails with EPIPE - which,
 	// unhandled, kills this worker before it can stop its app, orphaning it. Never fatal here.
 	const ignoreStreamError = (): void => {};
@@ -81,8 +69,6 @@ export function runWorker(
 	async function report(message: ExitReport): Promise<void> {
 		if (reported) return;
 		reported = true;
-		stdoutPrefixer.flush();
-		stderrPrefixer.flush();
 		await Promise.all([
 			drained(process.stdout, outputOpen),
 			drained(process.stderr, outputOpen),
@@ -108,13 +94,13 @@ export function runWorker(
 		treeKill(pid, "SIGTERM");
 		const timeoutMs = config.stopTimeoutMs ?? DEFAULT_STOP_TIMEOUT_MS;
 		if (await exitsWithin(timeoutMs)) return;
-		stderrPrefixer.write(
-			`braid: "${config.name}" did not exit within ${timeoutMs}ms of SIGTERM; sending SIGKILL\n`,
+		notice(
+			`"${config.name}" did not exit within ${timeoutMs}ms of SIGTERM; sending SIGKILL`,
 		);
 		treeKill(pid, "SIGKILL");
 		if (await exitsWithin(SIGKILL_EXIT_WAIT_MS)) return;
-		stderrPrefixer.write(
-			`braid: "${config.name}" still hadn't exited ${SIGKILL_EXIT_WAIT_MS}ms after SIGKILL; giving up waiting on it\n`,
+		notice(
+			`"${config.name}" still hadn't exited ${SIGKILL_EXIT_WAIT_MS}ms after SIGKILL; giving up waiting on it`,
 		);
 		void report({ code: null, signal: "SIGKILL", stoppedBySignal: true });
 	}
@@ -145,8 +131,8 @@ export function runWorker(
 		appPid = app.pid;
 		sendStatus({ type: "app", pid: app.pid }, () => {});
 	}
-	app.stdout?.on("data", (chunk: Buffer) => stdoutPrefixer.write(chunk));
-	app.stderr?.on("data", (chunk: Buffer) => stderrPrefixer.write(chunk));
+	app.stdout?.on("data", forward(process.stdout));
+	app.stderr?.on("data", forward(process.stderr));
 
 	// Node can emit 'error' (a spawn failure: ENOENT, EACCES) and may or may not follow it with
 	// 'exit' - settled makes whichever arrives first the only one that counts.
@@ -156,9 +142,7 @@ export function runWorker(
 		settled = true;
 		appExited = true;
 		resolveAppExit();
-		stderrPrefixer.write(
-			`braid: failed to start "${config.command}": ${error.message}\n`,
-		);
+		notice(`failed to start "${config.command}": ${error.message}`);
 		void report({ code: null, signal: null, spawnError: error.message });
 	});
 	app.on("exit", (code, signal) => {
@@ -198,9 +182,12 @@ export function runWorker(
 			}
 			const message =
 				error instanceof Error ? (error.stack ?? error.message) : String(error);
-			stderrPrefixer.write(`braid: worker internal error: ${message}\n`);
-			stderrPrefixer.flush();
-			process.exit(1);
+			try {
+				notice(`worker internal error: ${message}`, () => process.exit(1));
+			} catch {
+				// The channel to the daemon is gone too - nothing left to tell.
+				process.exit(1);
+			}
 		},
 	};
 }
@@ -209,8 +196,7 @@ export function runWorker(
 // unit-tested directly.
 /* istanbul ignore next */
 if (process.env[WORKER_CONFIG_ENV]) {
-	const { config, timestamps } = readWorkerSettings(process.env);
-	const worker = runWorker(config, timestamps);
+	const worker = runWorker(readWorkerSettings(process.env));
 	process.on("uncaughtException", worker.fatal);
 	process.on("unhandledRejection", worker.fatal);
 }

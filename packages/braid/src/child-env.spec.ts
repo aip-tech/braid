@@ -8,7 +8,6 @@ describe("childEnv", () => {
 			BRAID_DAEMON: "1",
 			BRAID_DAEMON_INPUT: "{...}",
 			BRAID_CONFIG: "{...}",
-			BRAID_LOG_TIMESTAMPS: "1",
 			BRAID_USER_SETTING: "mine",
 		};
 		const env = childEnv(base, { PORT: "3000", BRAID_CONFIG: "sneaky" });

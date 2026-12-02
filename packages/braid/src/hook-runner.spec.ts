@@ -38,23 +38,15 @@ describe("createHookRunner", () => {
 		rmSync(dir, { recursive: true, force: true });
 	});
 
-	it("resolves true for a hook that exits 0, with its output prefixed into the owning process's log", async () => {
+	it("resolves true for a hook that exits 0, handing over each line it printed under the owning process's name", async () => {
 		const ok = await runner.run(
 			nodeHook("console.log('built'); console.error('warned')"),
 			{ name: "api", cwd: dir, env: process.env },
 		);
 		expect(ok).toBe(true);
 		expect(lines).toEqual([
-			{
-				name: "api",
-				stream: "stdout",
-				line: expect.stringMatching(/\[api\].* built\n$/),
-			},
-			{
-				name: "api",
-				stream: "stderr",
-				line: expect.stringMatching(/\[api\].* warned\n$/),
-			},
+			{ name: "api", stream: "stdout", line: "built" },
+			{ name: "api", stream: "stderr", line: "warned" },
 		]);
 	});
 

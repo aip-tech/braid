@@ -1,5 +1,3 @@
-import { StringDecoder } from "node:string_decoder";
-
 const COLOR_CODES: Record<string, string> = {
 	black: "30",
 	red: "31",
@@ -31,21 +29,6 @@ export function stripAnsi(text: string): string {
 	return text.replace(new RegExp(ANSI_PATTERN, "g"), "");
 }
 
-// linePrefixer's optional `HH:MM:SS.mmm ` timestamp, once colors are stripped.
-const TIMESTAMP_PREFIX = /^\d{2}:\d{2}:\d{2}\.\d{3} /;
-
-/**
- * The app's own text from one line of a process's prefixed output: colors stripped (braid's and
- * the app's own), then braid's timestamp and `[name] ` prefix removed. Undefined for braid's own
- * `braid: ...` notices, which are in the same stream but aren't the app's output.
- */
-export function appLineText(line: string, name: string): string | undefined {
-	let text = stripAnsi(line).replace(TIMESTAMP_PREFIX, "");
-	const tag = `[${name}] `;
-	if (text.startsWith(tag)) text = text.slice(tag.length);
-	return text.startsWith("braid: ") ? undefined : text;
-}
-
 // Every process gets its own configured color for its "[name]" prefix - braid's own messages
 // (and plugins') use one fixed, neutral color instead, so they read as clearly "not a process"
 // wherever they appear alongside real process output (most visibly interleaved in `--foreground`).
@@ -61,13 +44,6 @@ export function pluginTag(pluginName: string): string {
 	return colorize(`[plugin:${pluginName}]`, INTERNAL_TAG_COLOR);
 }
 
-export type LinePrefixer = {
-	/** Buffers partial lines across chunks and writes each complete line to `target`, prefixed. */
-	write(chunk: Buffer | string): void;
-	/** Flushes any trailing partial line (no trailing newline) as its own line. */
-	flush(): void;
-};
-
 function pad(n: number, width = 2): string {
 	return String(n).padStart(width, "0");
 }
@@ -79,45 +55,26 @@ function formatTimestamp(date: Date): string {
 	return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}.${pad(date.getMilliseconds(), 3)}`;
 }
 
-/** `sink` receives each already-prefixed, newline-terminated line - a real stream's `write`, or anything else. */
-export function linePrefixer(
-	sink: (line: string) => void,
-	name: string,
-	color?: string,
-	timestamps = false,
-): LinePrefixer {
-	const namePrefix = `${colorize(`[${name}]`, color)} `;
-	let buffer = "";
-	// A pipe hands over output in arbitrary byte chunks, so a multi-byte character (é, 日, an
-	// emoji) can be split across two of them. Decoding each chunk on its own would turn both
-	// halves into U+FFFD; the decoder holds an incomplete character back until the rest arrives.
-	const decoder = new StringDecoder("utf8");
+export type RenderOptions = {
+	/** The process the line belongs to. */
+	name: string;
+	/** Its configured color, for the `[name]` tag. */
+	color?: string;
+	/** Put a gray `HH:MM:SS.mmm` from the line's `at` before the tag. */
+	timestamps?: boolean;
+};
 
-	function prefixFor(): string {
-		if (!timestamps) return namePrefix;
-		// Computed per line, not once per chunk/flush - several lines can land in one chunk, each
-		// deserving its own real emission time rather than all sharing the chunk's arrival time.
-		return `${colorize(formatTimestamp(new Date()), "gray")} ${namePrefix}`;
-	}
-
-	return {
-		write(chunk) {
-			buffer += typeof chunk === "string" ? chunk : decoder.write(chunk);
-			const lines = buffer.split("\n");
-			// istanbul ignore next -- String.split always returns at least one element (even for an
-			// empty string), so pop() here can never actually be undefined.
-			buffer = lines.pop() ?? "";
-			for (const line of lines) {
-				sink(`${prefixFor()}${line}\n`);
-			}
-		},
-		flush() {
-			// Whatever the decoder was still holding (a truncated character at the very end).
-			buffer += decoder.end();
-			if (buffer.length > 0) {
-				sink(`${prefixFor()}${buffer}\n`);
-				buffer = "";
-			}
-		},
-	};
+/**
+ * One line of a process's output as braid shows it in log files, `--foreground` and `braid logs`:
+ * `[name] text`, with the tag in the process's color, an optional timestamp, and a newline.
+ */
+export function renderLine(
+	line: { text: string; at: number },
+	{ name, color, timestamps }: RenderOptions,
+): string {
+	const tag = `${colorize(`[${name}]`, color)} `;
+	const stamp = timestamps
+		? `${colorize(formatTimestamp(new Date(line.at)), "gray")} `
+		: "";
+	return `${stamp}${tag}${line.text}\n`;
 }

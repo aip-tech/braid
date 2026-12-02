@@ -28,7 +28,7 @@ import {
 	safeEmit,
 	type WorkerSnapshot,
 } from "./plugin-runtime.js";
-import { braidTag, linePrefixer } from "./prefix.js";
+import { braidTag, renderLine } from "./prefix.js";
 import {
 	currentStartId,
 	liveRecordedPids,
@@ -471,6 +471,10 @@ export async function runManager(
 		"core:logger": {
 			dir: logsDir,
 			maxSizeBytes: options.logs?.maxSizeBytes,
+			colors: Object.fromEntries(
+				configs.map((config) => [config.name, config.color]),
+			),
+			timestamps: options.logs?.timestamps,
 		},
 	};
 	let controlPort: number;
@@ -695,22 +699,49 @@ export async function runManager(
 	};
 	requestShutdownFromPlugin = () => void shutdown(0);
 
-	/** Writes `message` into `config`'s own log only, prefixed the same way its output already is. */
+	const colorOf = new Map(configs.map((config) => [config.name, config.color]));
+
+	/**
+	 * One line of a process's log - its app's output, a hook's, or braid's own - as `processLine`,
+	 * and rendered the way it's always looked as the deprecated `processOutput`.
+	 */
+	function emitLine(
+		name: string,
+		stream: "stdout" | "stderr",
+		source: "app" | "hook" | "braid",
+		text: string,
+	): void {
+		const at = Date.now();
+		void safeEmit(emitter, "processLine", {
+			type: "processLine",
+			name,
+			stream,
+			source,
+			text,
+			at,
+		});
+		void safeEmit(emitter, "processOutput", {
+			type: "processOutput",
+			name,
+			stream,
+			chunk: Buffer.from(
+				renderLine(
+					{ text, at },
+					{
+						name,
+						color: colorOf.get(name),
+						timestamps: options.logs?.timestamps,
+					},
+				),
+			),
+		});
+	}
+
+	/** Writes `message` into `config`'s own log only, as braid's. */
 	function logToProcess(config: ProcessConfig, message: string): void {
-		const prefixer = linePrefixer(
-			(line) =>
-				void safeEmit(emitter, "processOutput", {
-					type: "processOutput",
-					name: config.name,
-					stream: "stderr",
-					chunk: Buffer.from(line),
-				}),
-			config.name,
-			config.color,
-			options.logs?.timestamps,
-		);
-		prefixer.write(`braid: ${message}`);
-		prefixer.flush();
+		for (const line of `braid: ${message}`.trimEnd().split("\n")) {
+			emitLine(config.name, "stderr", "braid", line);
+		}
 	}
 
 	/** Stops the whole stack over `config`'s crash. A slot can't report one once a shutdown has
@@ -739,14 +770,7 @@ export async function runManager(
 	}
 
 	const hookRunner = createHookRunner({
-		emitOutput: (name, stream, line) =>
-			void safeEmit(emitter, "processOutput", {
-				type: "processOutput",
-				name,
-				stream,
-				chunk: Buffer.from(line),
-			}),
-		timestamps: options.logs?.timestamps,
+		emitOutput: (name, stream, text) => emitLine(name, stream, "hook", text),
 	});
 
 	for (const config of configs) {
@@ -755,19 +779,12 @@ export async function runManager(
 			spawnWorker: createWorkerSpawner({
 				config,
 				baseCwd,
-				timestamps: options.logs?.timestamps,
-				emitOutput: (stream, chunk) =>
-					void safeEmit(emitter, "processOutput", {
-						type: "processOutput",
-						name: config.name,
-						stream,
-						chunk,
-					}),
+				emitLine: (line) =>
+					emitLine(config.name, line.stream, line.source, line.text),
 			}),
 			runHook: (kind, hook, signal) =>
 				hookRunner.run(hook, {
 					name: config.name,
-					color: config.color,
 					// beforeRestart used to run inside the worker, in the process's own cwd and with
 					// its own env; onRestart and dependsOn.run have always run from the base cwd.
 					cwd: kind === "beforeRestart" ? processCwd : baseCwd,

@@ -262,6 +262,24 @@ describe("firstReady", () => {
 		expect(h.state()).toBe("running");
 	});
 
+	it("matches readyPattern against the app's text with its colors stripped", async () => {
+		const h = harness(
+			{ readyPattern: "ready in" },
+			{ isStartAfterTarget: true },
+		);
+		let ready = false;
+		void h.slot.firstReady.then(() => (ready = true));
+		h.slot.start("boot");
+		await flush();
+		h.current().send({
+			type: "output",
+			stream: "stdout",
+			text: "\x1b[32mready\x1b[39m in 300 ms",
+		});
+		await flush();
+		expect(ready).toBe(true);
+	});
+
 	it("doesn't wait on readyPattern for a first start nothing waits on", async () => {
 		const h = harness({ readyPattern: "^listening" });
 		h.slot.start("boot");

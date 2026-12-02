@@ -193,7 +193,7 @@ export type BraidConfig = {
 		/**
 		 * Prepend a `HH:MM:SS.mmm` timestamp to every log line, in both the log files/API and the
 		 * `[name]` prefix shown in the terminal during `braid start` - they're the same bytes, see
-		 * `prefix.ts`'s `linePrefixer`, so there's no way to enable one without the other.
+		 * `prefix.ts`'s `renderLine`, so there's no way to enable one without the other.
 		 * @default false
 		 */
 		timestamps?: boolean;
@@ -240,7 +240,26 @@ export type PluginLifecycleEvent =
 			name: string;
 	  }
 	| {
-			/** Raw stdout/stderr bytes from a child, already line-prefixed. */
+			/**
+			 * One line of a process's log, without its newline: its app's output (`source: "app"`),
+			 * one of its hooks' (`"hook"`), or one of braid's own messages about it (`"braid"`).
+			 * `text` is exactly what was printed, the app's own colors included - no `[name]` tag or
+			 * timestamp. `at` is when braid received it, in milliseconds since the epoch.
+			 */
+			type: "processLine";
+			name: string;
+			stream: "stdout" | "stderr";
+			source: "app" | "hook" | "braid";
+			text: string;
+			at: number;
+	  }
+	| {
+			/**
+			 * One line of a process's log, rendered the way braid shows it: `[name]` tag, optional
+			 * timestamp, trailing newline. Fires straight after the matching `processLine`.
+			 * @deprecated Use `processLine`, which carries the line's text and source separately.
+			 * `processOutput` will be removed in braid 0.12.
+			 */
 			type: "processOutput";
 			name: string;
 			stream: "stdout" | "stderr";

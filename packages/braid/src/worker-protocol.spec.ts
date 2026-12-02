@@ -29,13 +29,9 @@ describe("workerStopTimeoutMs", () => {
 });
 
 describe("the spawn handshake", () => {
-	it("hands the worker its config and the timestamps setting", () => {
+	it("hands the worker its config", () => {
 		const config = { name: "web", command: "node", args: ["server.js"] };
-		expect(readWorkerSettings(workerEnv(config, true))).toEqual({
-			config,
-			timestamps: true,
-		});
-		expect(readWorkerSettings(workerEnv(config, false)).timestamps).toBe(false);
+		expect(readWorkerSettings(workerEnv(config))).toEqual(config);
 	});
 
 	it("fails clearly in a worker started without a config", () => {
