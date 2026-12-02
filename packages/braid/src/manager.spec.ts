@@ -3401,8 +3401,11 @@ describe("stack policy over process slots", () => {
 		expect(starts(webStarts)).toBe(0);
 
 		expect((await act("start", "api")).status).toBe(200);
-		await waitFor(() => starts(webStarts) === 1, { timeoutMs: 8000 });
-		expect(starts(apiStarts)).toBe(1);
+		// api has no readyPattern, so web spawns as soon as api has - either app can record its start
+		// first.
+		await waitFor(() => starts(apiStarts) === 1 && starts(webStarts) === 1, {
+			timeoutMs: 8000,
+		});
 
 		await stopFromPidfile(pidfilePath);
 		expect(await managerPromise).toBe(0);
