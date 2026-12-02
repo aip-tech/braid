@@ -11,6 +11,10 @@ import treeKill from "tree-kill";
 import { runWorker } from "./worker.js";
 import { APP_CLOSE_WAIT_MS, SIGKILL_EXIT_WAIT_MS } from "./worker-protocol.js";
 
+/** Runs the setImmediate a fake timer that has just fired scheduled (a zero-length advance
+ *  doesn't reach it). */
+const runScheduledImmediate = () => vi.runOnlyPendingTimersAsync();
+
 type FakeChild = EventEmitter & {
 	pid: number;
 	stdout: EventEmitter;
@@ -244,6 +248,27 @@ describe("runWorker", () => {
 			await vi.advanceTimersByTimeAsync(APP_CLOSE_WAIT_MS - 1);
 			expect(sentMessages).toEqual([]);
 			await vi.advanceTimersByTimeAsync(1);
+			await runScheduledImmediate();
+			expect(sentMessages).toEqual([
+				{ source: "braid-worker", type: "exit", code: 0, signal: null },
+			]);
+		});
+
+		it("still forwards output read in the same turn as that wait running out, before reporting", async () => {
+			runWorker({ name: "web", command: "node" });
+			const child = lastChild();
+			child.emit("exit", 0, null);
+			// Scheduled after the worker's own wait, for the same moment: output already sitting in
+			// the pipe when a stalled event loop wakes up and finds the wait has run out.
+			let reportedFirst: boolean | undefined;
+			setTimeout(() => {
+				reportedFirst = sentMessages.length > 0;
+				child.stderr.emit("data", Buffer.from("last words\n"));
+			}, APP_CLOSE_WAIT_MS);
+			await vi.advanceTimersByTimeAsync(APP_CLOSE_WAIT_MS);
+			await runScheduledImmediate();
+			expect(reportedFirst).toBe(false);
+			expect(stderrWrites.join("")).toContain("last words");
 			expect(sentMessages).toEqual([
 				{ source: "braid-worker", type: "exit", code: 0, signal: null },
 			]);
