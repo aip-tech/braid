@@ -7,6 +7,7 @@ import {
 	formatStarted,
 	formatUptime,
 	type HistorySample,
+	linkableUrl,
 	type ProcessStatus,
 	postAction,
 	updateHistory,
@@ -254,5 +255,20 @@ describe("fetchBraidVersion", () => {
 		);
 
 		expect(await fetchBraidVersion()).toBeUndefined();
+	});
+});
+
+describe("linkableUrl", () => {
+	it("allows a web address", () => {
+		expect(linkableUrl("http://localhost:3000")).toBe("http://localhost:3000");
+		expect(linkableUrl("https://app.test/path")).toBe("https://app.test/path");
+	});
+
+	it("refuses anything that isn't http(s), or isn't a URL at all", () => {
+		expect(linkableUrl("javascript:alert(1)")).toBeUndefined();
+		expect(linkableUrl("file:///etc/passwd")).toBeUndefined();
+		expect(linkableUrl("localhost:3000")).toBeUndefined();
+		expect(linkableUrl("not a url")).toBeUndefined();
+		expect(linkableUrl(undefined)).toBeUndefined();
 	});
 });

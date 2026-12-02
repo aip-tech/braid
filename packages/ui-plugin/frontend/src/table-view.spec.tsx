@@ -293,3 +293,49 @@ describe("TableView", () => {
 		expect(onAction).toHaveBeenCalledWith("restart", "api");
 	});
 });
+
+describe("TableView url", () => {
+	function renderRow(url?: string) {
+		act(() =>
+			render(
+				<TableView
+					processes={[makeProcess({ url })]}
+					pending={new Set()}
+					rowErrors={new Map()}
+					onAction={() => {}}
+				/>,
+				container,
+			),
+		);
+		return container.querySelector("tbody tr td") as HTMLElement;
+	}
+
+	it("links a process's url beside its name, opening in a new tab", () => {
+		const link = renderRow("http://localhost:3000").querySelector(
+			"a.process-url",
+		) as HTMLAnchorElement;
+		expect(link.href).toBe("http://localhost:3000/");
+		expect(link.textContent).toBe("localhost:3000");
+		expect(link.target).toBe("_blank");
+		expect(link.rel).toBe("noopener noreferrer");
+	});
+
+	it("keeps a url's path and query in the link text", () => {
+		const link = renderRow("https://app.test/admin?tab=1").querySelector(
+			"a.process-url",
+		) as HTMLAnchorElement;
+		expect(link.textContent).toBe("app.test/admin?tab=1");
+	});
+
+	it("shows a url that isn't a web address as text, never as a link", () => {
+		const cell = renderRow("javascript:alert(1)");
+		expect(cell.querySelector("a.process-url")).toBeNull();
+		expect(cell.querySelector(".process-url")?.textContent).toBe(
+			"javascript:alert(1)",
+		);
+	});
+
+	it("shows nothing extra for a process without a url", () => {
+		expect(renderRow().querySelector(".process-url")).toBeNull();
+	});
+});

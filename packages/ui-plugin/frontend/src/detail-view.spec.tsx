@@ -380,3 +380,35 @@ describe("DetailView", () => {
 function formattedLastCpu(): string {
 	return "2.0%";
 }
+
+describe("DetailView url", () => {
+	function renderDetail(url?: string) {
+		act(() =>
+			render(
+				<DetailView
+					name="api"
+					process={makeProcess({ url })}
+					statusLoaded={true}
+					history={[]}
+					pending={new Set()}
+					rowErrors={new Map()}
+					onAction={() => {}}
+				/>,
+				container,
+			),
+		);
+		return container.querySelector(".detail-meta") as HTMLElement;
+	}
+
+	it("links the process's url in its details", () => {
+		const link = renderDetail("https://app.test/").querySelector(
+			"a.process-url",
+		) as HTMLAnchorElement;
+		expect(link.href).toBe("https://app.test/");
+		expect(link.target).toBe("_blank");
+	});
+
+	it("leaves the url out when the process has none", () => {
+		expect(renderDetail().querySelector(".process-url")).toBeNull();
+	});
+});

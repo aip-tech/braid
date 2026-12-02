@@ -9,6 +9,7 @@ import {
 } from "./api.js";
 import { BackIcon, RestartIcon, StartIcon, StopIcon } from "./icons.js";
 import { LogPane } from "./log-pane.js";
+import { ProcessUrl } from "./process-url.js";
 import { Sparkline } from "./sparkline.js";
 
 type DetailViewProps = {
@@ -61,6 +62,11 @@ export function DetailView({
 					</span>
 				</div>
 				<div class="detail-meta">
+					{process?.url !== undefined && (
+						<span>
+							<ProcessUrl url={process.url} />
+						</span>
+					)}
 					<span>
 						PID{" "}
 						<span class="badge badge-pid">

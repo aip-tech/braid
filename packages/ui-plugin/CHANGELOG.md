@@ -9,6 +9,12 @@ minor version bump.
 
 Requires `@aip-tech/braid` 0.11.0 or later.
 
+### Added
+
+- A process's configured `url` shows under its name in the table and in
+  its detail view, as a link that opens in a new tab. Only `http` and
+  `https` addresses become links.
+
 ### Changed
 
 - The log pane follows on from exactly where its history ends, and
