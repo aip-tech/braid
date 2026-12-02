@@ -98,8 +98,8 @@
 							<thead><tr><th>Route</th><th>Description</th></tr></thead>
 							<tbody>
 								<tr><td><code>GET /api/status</code></td><td>The <a href="#process-status">status entries</a>, as JSON.</td></tr>
-								<tr><td><code>GET /api/logs</code></td><td>Output. Query: <code>name</code>, <code>lines</code>, <code>follow=true</code>, <code>json=true</code>.</td></tr>
-								<tr><td><code>GET /api/logs/history</code></td><td>Older output, a page at a time. Query: <code>name</code>, <code>lines</code>, <code>before</code> (a cursor from the previous page), <code>json=true</code>.</td></tr>
+								<tr><td><code>GET /api/logs</code></td><td>Output. Query: <code>name</code>, <code>lines</code>, <code>follow=true</code>, <code>json=true</code>. With <code>json=true</code>, each line is <code>{ name, text, seq }</code>, where <code>seq</code> numbers that process's lines from 1 for the life of the daemon. Add <code>ansi=true</code> to keep colors in <code>text</code>, and, with a <code>name</code>, <code>after=&lt;seq&gt;</code> to get only the lines after that one (instead of <code>lines</code>), so a follow can resume exactly where it left off.</td></tr>
+								<tr><td><code>GET /api/logs/history</code></td><td>Older output, a page at a time. Query: <code>name</code>, <code>lines</code>, <code>before</code> (a cursor from the previous page), <code>json=true</code>. The newest page (no <code>before</code>) also has <code>endSeq</code>, the <code>seq</code> of the last line written so far (0 if none): follow <code>/api/logs</code> with <code>after=endSeq</code> to carry on from it.</td></tr>
 								<tr><td><code>POST /api/processes/start</code></td><td>Start a process. Query: <code>name</code>.</td></tr>
 								<tr><td><code>POST /api/processes/stop</code></td><td>Stop a process. Query: <code>name</code>.</td></tr>
 								<tr><td><code>POST /api/processes/restart</code></td><td>Restart a process. Query: <code>name</code>.</td></tr>

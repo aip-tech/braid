@@ -88,7 +88,11 @@ function emitOutput(emitter: EventEmitter, name: string, text: string): void {
 	}
 }
 
-type HistoryResponse = { lines: string[]; cursor: string | null };
+type HistoryResponse = {
+	lines: string[];
+	cursor: string | null;
+	endSeq?: number;
+};
 
 async function fetchHistory(
 	h: Awaited<ReturnType<typeof createHarness>>,
@@ -507,8 +511,8 @@ describe("core:logger plugin", () => {
 						.split("\n")
 						.map((line) => JSON.parse(line)),
 				).toEqual([
-					{ name: "web", text: "[web] one" },
-					{ name: "web", text: "[web] plain two" },
+					{ name: "web", text: "[web] one", seq: 1 },
+					{ name: "web", text: "[web] plain two", seq: 2 },
 				]);
 				await h.cleanup();
 			});
@@ -525,8 +529,8 @@ describe("core:logger plugin", () => {
 					.split("\n")
 					.map((line) => JSON.parse(line));
 				expect(lines).toEqual([
-					{ name: "web", text: "[web] three" },
-					{ name: "web", text: "[web] four" },
+					{ name: "web", text: "[web] three", seq: 3 },
+					{ name: "web", text: "[web] four", seq: 4 },
 				]);
 				await h.cleanup();
 			});
@@ -543,8 +547,12 @@ describe("core:logger plugin", () => {
 					.trim()
 					.split("\n")
 					.map((line) => JSON.parse(line));
-				expect(lines).toContainEqual({ name: "web", text: "[web] a" });
-				expect(lines).toContainEqual({ name: "worker", text: "[worker] b" });
+				expect(lines).toContainEqual({ name: "web", text: "[web] a", seq: 1 });
+				expect(lines).toContainEqual({
+					name: "worker",
+					text: "[worker] b",
+					seq: 1,
+				});
 				await h.cleanup();
 			});
 
@@ -561,7 +569,7 @@ describe("core:logger plugin", () => {
 				const { value } = await reader.read();
 				expect(
 					JSON.parse(Buffer.from(value ?? new Uint8Array()).toString()),
-				).toEqual({ name: "web", text: "[web] live line" });
+				).toEqual({ name: "web", text: "[web] live line", seq: 1 });
 
 				h.emitter.emit("daemonStopped", { type: "daemonStopped" });
 				await h.cleanup();
@@ -595,7 +603,7 @@ describe("core:logger plugin", () => {
 					JSON.parse(
 						Buffer.from(jsonChunk.value ?? new Uint8Array()).toString(),
 					),
-				).toEqual({ name: "web", text: "[web] shared" });
+				).toEqual({ name: "web", text: "[web] shared", seq: 1 });
 
 				h.emitter.emit("daemonStopped", { type: "daemonStopped" });
 				await h.cleanup();
@@ -628,7 +636,7 @@ describe("core:logger plugin", () => {
 			const h = await createHarness();
 			const { status, body } = await fetchHistory(h, { name: "web" });
 			expect(status).toBe(200);
-			expect(body).toEqual({ lines: [], cursor: null });
+			expect(body).toEqual({ lines: [], cursor: null, endSeq: 0 });
 			await h.cleanup();
 		});
 
@@ -834,6 +842,113 @@ describe("core:logger plugin", () => {
 			expect(after.body?.lines).toEqual(["stale one", "stale two"]);
 			expect(after.body?.cursor).toBeNull();
 
+			await h.cleanup();
+		});
+	});
+
+	describe("sequence numbers", () => {
+		/** Opens a json follow for `web` with `query` and returns a reader of its framed lines. */
+		async function follow(
+			h: Awaited<ReturnType<typeof createHarness>>,
+			query: string,
+		) {
+			const res = await fetch(
+				`http://127.0.0.1:${h.port}/api/logs?name=web&json=true&follow=true${query}`,
+				{ headers: { Authorization: `Bearer ${h.token}` } },
+			);
+			const reader = res.body?.getReader();
+			if (!reader) throw new Error("expected a readable response body");
+			let buffered = "";
+			return {
+				/** Reads until `count` lines have arrived. */
+				async take(count: number) {
+					while (buffered.split("\n").length - 1 < count) {
+						const { value } = await reader.read();
+						buffered += Buffer.from(value ?? new Uint8Array()).toString();
+					}
+					const lines = buffered.split("\n");
+					buffered = lines.slice(count).join("\n");
+					return lines.slice(0, count).map((line) => JSON.parse(line));
+				},
+			};
+		}
+
+		it("numbers each process's lines from 1, on live json lines too", async () => {
+			const h = await createHarness();
+			emitOutput(h.emitter, "web", "one\ntwo\n");
+			emitOutput(h.emitter, "worker", "elsewhere\n");
+			const stream = await follow(h, "");
+			expect(await stream.take(2)).toEqual([
+				{ name: "web", text: "[web] one", seq: 1 },
+				{ name: "web", text: "[web] two", seq: 2 },
+			]);
+			emitOutput(h.emitter, "web", "three\n");
+			expect(await stream.take(1)).toEqual([
+				{ name: "web", text: "[web] three", seq: 3 },
+			]);
+			h.emitter.emit("daemonStopped", { type: "daemonStopped" });
+			await h.cleanup();
+		});
+
+		it("replays only the lines after `after`, then carries on live", async () => {
+			const h = await createHarness();
+			emitOutput(h.emitter, "web", "one\ntwo\nthree\n");
+			const stream = await follow(h, "&after=2&lines=50");
+			expect(await stream.take(1)).toEqual([
+				{ name: "web", text: "[web] three", seq: 3 },
+			]);
+			emitOutput(h.emitter, "web", "four\n");
+			expect(await stream.take(1)).toEqual([
+				{ name: "web", text: "[web] four", seq: 4 },
+			]);
+			h.emitter.emit("daemonStopped", { type: "daemonStopped" });
+			await h.cleanup();
+		});
+
+		it("replays across a rotation, from the backup file into the current one", async () => {
+			const h = await createHarness();
+			emitOutput(h.emitter, "web", "one\ntwo\n");
+			h.emitter.emit("processRestart", { type: "processRestart", name: "web" });
+			emitOutput(h.emitter, "web", "three\n");
+			const stream = await follow(h, "&after=1");
+			expect(await stream.take(2)).toEqual([
+				{ name: "web", text: "[web] two", seq: 2 },
+				{ name: "web", text: "[web] three", seq: 3 },
+			]);
+			h.emitter.emit("daemonStopped", { type: "daemonStopped" });
+			await h.cleanup();
+		});
+
+		it("keeps the colors in each line's text with ansi=true", async () => {
+			const h = await createHarness({ colors: { web: "blue" } });
+			emitOutput(h.emitter, "web", "\x1b[32mok\x1b[0m\n");
+			const stream = await follow(h, "&after=0&ansi=true");
+			expect(await stream.take(1)).toEqual([
+				{
+					name: "web",
+					text: "\x1b[34m[web]\x1b[0m \x1b[32mok\x1b[0m",
+					seq: 1,
+				},
+			]);
+			h.emitter.emit("daemonStopped", { type: "daemonStopped" });
+			await h.cleanup();
+		});
+
+		it("gives the newest history page the seq it ends at, to follow on from", async () => {
+			const h = await createHarness();
+			// Nothing written by this run yet: everything after 0 is new.
+			expect((await fetchHistory(h, { name: "web" })).body?.endSeq).toBe(0);
+			emitOutput(h.emitter, "web", "one\ntwo\n");
+			h.emitter.emit("processRestart", { type: "processRestart", name: "web" });
+			// The current file is empty after the rotation, but the last line written was 2.
+			const newest = await fetchHistory(h, { name: "web", lines: 1 });
+			expect(newest.body?.endSeq).toBe(2);
+			const older = await fetchHistory(h, {
+				name: "web",
+				lines: 1,
+				before: newest.body?.cursor,
+			});
+			expect(older.body).not.toHaveProperty("endSeq");
 			await h.cleanup();
 		});
 	});

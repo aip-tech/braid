@@ -1,59 +1,10 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
-	dropAlreadySeenPrefix,
 	type LoadOlderState,
 	LogController,
 	splitIntoLines,
 } from "./log-controller.js";
-
-describe("dropAlreadySeenPrefix", () => {
-	it("returns every line unchanged when nothing overlaps", () => {
-		expect(dropAlreadySeenPrefix(["a", "b"], ["c", "d"])).toEqual(["c", "d"]);
-	});
-
-	it("returns every line unchanged when there's nothing existing to compare against", () => {
-		expect(dropAlreadySeenPrefix([], ["a", "b"])).toEqual(["a", "b"]);
-	});
-
-	it("drops a varied (non-repeating) overlap in full", () => {
-		expect(dropAlreadySeenPrefix(["a", "b", "c"], ["b", "c", "d"])).toEqual([
-			"d",
-		]);
-	});
-
-	it("drops the entire replay when it's fully contained in what's already shown", () => {
-		expect(dropAlreadySeenPrefix(["a", "b", "c"], ["b", "c"])).toEqual([]);
-	});
-
-	it("drops a single matching line even when it repeats the line before it", () => {
-		// The minimum unambiguous case: dropping exactly one duplicate is an acceptable, bounded
-		// risk (a genuine reconnect replay is usually literally this), unlike dropping a whole run.
-		expect(dropAlreadySeenPrefix(["OK"], ["OK", "new"])).toEqual(["new"]);
-	});
-
-	it("does not drop a run of identical lines wholesale, favoring a visible duplicate over losing real output", () => {
-		// Regression test: a process logging a repeating "OK" line, then a reconnect replay that
-		// happens to start with several more "OK"s (which could be a genuine replay of the same
-		// bytes, or brand new output that just repeats the same text) followed by real new content.
-		// The old greedy-longest-match behavior dropped the first three "OK"s outright, on the
-		// unverifiable assumption they were a replay rather than new output.
-		const existing = ["boot", "OK", "OK", "OK"];
-		const replay = ["OK", "OK", "OK", "OK", "new"];
-		expect(dropAlreadySeenPrefix(existing, replay)).toEqual([
-			"OK",
-			"OK",
-			"OK",
-			"new",
-		]);
-	});
-
-	it("still drops a fully-repeating replay down to a single duplicate line, not zero", () => {
-		const existing = ["OK", "OK", "OK"];
-		const replay = ["OK", "OK", "OK"];
-		expect(dropAlreadySeenPrefix(existing, replay)).toEqual(["OK", "OK"]);
-	});
-});
 
 describe("splitIntoLines", () => {
 	it("buffers a chunk with no newline entirely as the new pending line", () => {
@@ -110,7 +61,27 @@ describe("splitIntoLines", () => {
 // replay-resolve window and the reconnect retry delay), rather than mocking the class away as
 // log-pane.spec.tsx does for testing LogPane's own wiring.
 
-type HistoryResponse = { lines: string[]; cursor: string | null };
+type HistoryResponse = {
+	lines: string[];
+	cursor: string | null;
+	endSeq?: number;
+};
+
+/** What the live follow sends: one ndjson line per log line, numbered from `firstSeq`. */
+function ndjson(firstSeq: number, ...texts: string[]): string {
+	return texts
+		.map(
+			(text, i) =>
+				`${JSON.stringify({ name: "web", text, seq: firstSeq + i })}\n`,
+		)
+		.join("");
+}
+
+function rows(): Array<string | null> {
+	return [...logInnerEl.querySelectorAll(".log-line")].map(
+		(row) => row.textContent,
+	);
+}
 
 function jsonResponse(body: unknown, status = 200): Response {
 	return {
@@ -187,7 +158,11 @@ function nameOf(url: string): string | null {
 
 function defaultRouter(url: string): Response {
 	if (url.includes("/api/logs/history")) {
-		return jsonResponse({ lines: [], cursor: null } satisfies HistoryResponse);
+		return jsonResponse({
+			lines: [],
+			cursor: null,
+			endSeq: 0,
+		} satisfies HistoryResponse);
 	}
 	if (url.includes("/api/logs")) return streamResponse([]);
 	throw new Error(`unexpected fetch: ${url}`);
@@ -864,164 +839,118 @@ describe("LogController: live follow stream response handling", () => {
 });
 
 describe("LogController: live streaming content", () => {
-	it("splits chunks on newlines (even split across chunk boundaries) once the replay window resolves", async () => {
+	it("follows on from the history's endSeq, as json with colors kept", async () => {
+		const urls: string[] = [];
 		fetchImpl = (url) => {
-			if (url.includes("/history"))
-				return jsonResponse({ lines: [], cursor: null });
-			return streamResponse(["line one\nline t", "wo\nline three\n"]);
+			urls.push(url);
+			if (url.includes("/history")) {
+				return jsonResponse({ lines: ["one", "two"], cursor: null, endSeq: 2 });
+			}
+			return openEndedStreamResponse([ndjson(3, "three")]);
 		};
 		makeController().start("web");
 		await flush();
-		await vi.advanceTimersByTimeAsync(400);
 
-		const rows = [...logInnerEl.querySelectorAll(".log-line")].map(
-			(row) => row.textContent,
-		);
-		expect(rows).toEqual(["line one", "line two", "line three"]);
+		const follow = new URL(urls[1], "http://localhost").searchParams;
+		expect(follow.get("after")).toBe("2");
+		expect(follow.get("json")).toBe("true");
+		expect(follow.get("ansi")).toBe("true");
+		expect(rows()).toEqual(["one", "two", "three"]);
 	});
 
-	it("buffers replay lines until the resolve window elapses, deduping against existing history", async () => {
+	it("renders each line as it arrives, even one split across chunks", async () => {
+		const body = ndjson(1, "line one", "line two");
+		fetchImpl = (url) => {
+			if (url.includes("/history")) return defaultRouter(url);
+			return openEndedStreamResponse([body.slice(0, 20), body.slice(20)]);
+		};
+		makeController().start("web");
+		await flush();
+		expect(rows()).toEqual(["line one", "line two"]);
+	});
+
+	it("keeps every line of a run of identical ones", async () => {
 		fetchImpl = (url) => {
 			if (url.includes("/history")) {
 				return jsonResponse({
-					lines: ["existing one", "existing two"],
+					lines: ["ping", "ping"],
 					cursor: null,
+					endSeq: 2,
 				});
 			}
+			return openEndedStreamResponse([ndjson(3, "ping", "ping")]);
+		};
+		makeController().start("web");
+		await flush();
+		expect(rows()).toEqual(["ping", "ping", "ping", "ping"]);
+	});
+
+	it("resumes after the last line it received when the connection drops, losing nothing", async () => {
+		const follows: string[] = [];
+		fetchImpl = (url) => {
+			if (url.includes("/history")) {
+				return jsonResponse({ lines: [], cursor: null, endSeq: 0 });
+			}
+			follows.push(url);
+			if (follows.length === 1) {
+				const body = ndjson(1, "one", "two");
+				// Dropped partway through "two"'s line.
+				return streamResponse([body.slice(0, body.length - 5)]);
+			}
+			return openEndedStreamResponse([ndjson(2, "two", "three")]);
+		};
+		makeController().start("web");
+		await flush();
+		expect(rows()).toEqual(["one"]);
+
+		await vi.advanceTimersByTimeAsync(2000);
+		expect(
+			new URL(follows[1], "http://localhost").searchParams.get("after"),
+		).toBe("1");
+		expect(rows()).toEqual(["one", "two", "three"]);
+	});
+
+	it("ignores a line it has already shown", async () => {
+		fetchImpl = (url) => {
+			if (url.includes("/history")) {
+				return jsonResponse({ lines: ["one"], cursor: null, endSeq: 1 });
+			}
 			return openEndedStreamResponse([
-				"existing one\nexisting two\nnew line\n",
+				`${ndjson(1, "one")}not json\n${ndjson(2, "two")}`,
 			]);
 		};
 		makeController().start("web");
 		await flush();
-
-		expect(logInnerEl.querySelectorAll(".log-line").length).toBe(2);
-
-		await vi.advanceTimersByTimeAsync(400);
-		const rows = [...logInnerEl.querySelectorAll(".log-line")].map(
-			(row) => row.textContent,
-		);
-		expect(rows).toEqual(["existing one", "existing two", "new line"]);
+		expect(rows()).toEqual(["one", "two"]);
 	});
 
-	it("flushes a trailing partial (no-newline) line once the stream ends", async () => {
+	it("asks for the recent lines when history couldn't say where it ends", async () => {
+		const urls: string[] = [];
 		fetchImpl = (url) => {
-			if (url.includes("/history"))
-				return jsonResponse({ lines: [], cursor: null });
-			return streamResponse(["no newline at the end"]);
+			urls.push(url);
+			if (url.includes("/history")) return textResponse("boom", 500);
+			return openEndedStreamResponse([]);
 		};
 		makeController().start("web");
 		await flush();
-		await vi.advanceTimersByTimeAsync(400);
-
-		const rows = [...logInnerEl.querySelectorAll(".log-line")].map(
-			(row) => row.textContent,
-		);
-		expect(rows).toEqual(["no newline at the end"]);
+		const follow = new URL(urls[1], "http://localhost").searchParams;
+		expect(follow.get("after")).toBeNull();
+		expect(follow.get("lines")).toBe("300");
 	});
 
 	it("schedules a retry once the stream ends cleanly (the server only ever closes on shutdown/drop)", async () => {
 		let followCalls = 0;
 		fetchImpl = (url) => {
-			if (url.includes("/history"))
-				return jsonResponse({ lines: [], cursor: null });
+			if (url.includes("/history")) return defaultRouter(url);
 			followCalls++;
-			return streamResponse(["one\n"]);
+			return streamResponse([ndjson(1, "one")]);
 		};
 		makeController().start("web");
 		await flush();
-		await vi.advanceTimersByTimeAsync(400);
 		expect(followCalls).toBe(1);
 
 		await vi.advanceTimersByTimeAsync(2000);
 		expect(followCalls).toBe(2);
-	});
-
-	it("doesn't double-resolve replay when the stream ends cleanly after the replay window already resolved it", async () => {
-		let resolveRead:
-			| ((result: { done: boolean; value?: Uint8Array }) => void)
-			| undefined;
-		let readCalls = 0;
-		let followCalls = 0;
-		fetchImpl = (url) => {
-			if (url.includes("/history"))
-				return jsonResponse({ lines: [], cursor: null });
-			followCalls++;
-			return {
-				ok: true,
-				status: 200,
-				body: {
-					getReader: () => ({
-						async read() {
-							readCalls++;
-							if (readCalls === 1) {
-								return {
-									done: false,
-									value: new TextEncoder().encode("one\n"),
-								};
-							}
-							return new Promise((resolve) => {
-								resolveRead = resolve;
-							});
-						},
-					}),
-				},
-			} as unknown as Response;
-		};
-		makeController().start("web");
-		await flush(); // reads "one" (buffered), then blocks on the next read()
-		await vi.advanceTimersByTimeAsync(400); // replay window resolves, pushing "one" as a live line
-
-		resolveRead?.({ done: true, value: undefined }); // the connection now ends cleanly
-		await flush();
-
-		const rows = [...logInnerEl.querySelectorAll(".log-line")].map(
-			(row) => row.textContent,
-		);
-		expect(rows).toEqual(["one"]); // not duplicated by a second resolveReplay() pass
-		expect(followCalls).toBe(1);
-		await vi.advanceTimersByTimeAsync(2000);
-		expect(followCalls).toBe(2); // still retries on a clean end, same as before
-	});
-
-	it("flushes a partial line left over from a dropped connection once reconnected", async () => {
-		let followCalls = 0;
-		fetchImpl = (url) => {
-			if (url.includes("/history"))
-				return jsonResponse({ lines: [], cursor: null });
-			followCalls++;
-			if (followCalls === 1) {
-				let reads = 0;
-				return {
-					ok: true,
-					status: 200,
-					body: {
-						getReader: () => ({
-							async read() {
-								reads++;
-								if (reads === 1) {
-									return {
-										done: false,
-										value: new TextEncoder().encode("partial-no-newline"),
-									};
-								}
-								throw new Error("connection reset");
-							},
-						}),
-					},
-				} as unknown as Response;
-			}
-			return streamResponse([]);
-		};
-		makeController().start("web");
-		await flush();
-		await vi.advanceTimersByTimeAsync(400); // resolve replay on the first (now-dropped) connection
-		await vi.advanceTimersByTimeAsync(2000); // triggers the retry -> second, clean connection
-
-		const rows = [...logInnerEl.querySelectorAll(".log-line")].map(
-			(row) => row.textContent,
-		);
-		expect(rows).toContain("partial-no-newline");
 	});
 });
 
@@ -1075,19 +1004,22 @@ describe("LogController: trimming", () => {
 		// virtualizer's full measurement pass over every line, so the latter is needlessly slow.
 		const preload = SOFT_MAX_LOG_LINES - 5;
 		const extra = 10;
-		const bigChunk = `${Array.from({ length: extra }, (_, i) => `live-${i}`).join("\n")}\n`;
+		const bigChunk = ndjson(
+			preload + 1,
+			...Array.from({ length: extra }, (_, i) => `live-${i}`),
+		);
 		fetchImpl = (url) => {
 			if (url.includes("/history")) {
 				return jsonResponse({
 					lines: Array.from({ length: preload }, (_, i) => `history-${i}`),
 					cursor: null,
+					endSeq: preload,
 				});
 			}
 			return openEndedStreamResponse([bigChunk]);
 		};
 		makeController().start("web");
 		await flush();
-		await vi.advanceTimersByTimeAsync(400); // resolve replay, pushing all `extra` lines
 
 		expect(logInnerEl.style.height).toBe(
 			`${SOFT_MAX_LOG_LINES * ROW_ESTIMATE_PX}px`,
@@ -1127,6 +1059,7 @@ describe("LogController: trimming", () => {
 				return jsonResponse({
 					lines: Array.from({ length: preload }, (_, i) => `history-${i}`),
 					cursor: null,
+					endSeq: preload,
 				});
 			}
 			return manualStream;
@@ -1152,9 +1085,12 @@ describe("LogController: trimming", () => {
 		logEl.dispatchEvent(new Event("scroll"));
 
 		const extra = 10;
-		const bigChunk = `${Array.from({ length: extra }, (_, i) => `live-${i}`).join("\n")}\n`;
+		const bigChunk = ndjson(
+			preload + 1,
+			...Array.from({ length: extra }, (_, i) => `live-${i}`),
+		);
 		resolveRead?.({ done: false, value: new TextEncoder().encode(bigChunk) });
-		await vi.advanceTimersByTimeAsync(400); // resolve replay, pushing all `extra` lines
+		await flush();
 
 		expect(logInnerEl.style.height).toBe(
 			`${HARD_MAX_LOG_LINES * ROW_ESTIMATE_PX}px`,

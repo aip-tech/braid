@@ -1574,10 +1574,14 @@ describe("runCli", () => {
 				.map((line) => JSON.parse(line));
 			expect(parsed.length).toBeGreaterThan(0);
 			for (const line of parsed) {
-				expect(line).toEqual({ name: "solo", text: expect.any(String) });
-				// The whole point: no ANSI escape bytes or "[name]" bracket left in a JSON field a
-				// script would parse - both already covered directly in logger.spec.ts, checked here
-				// too since this is the actual CLI flag a user/script would run. Built from a code
+				expect(line).toEqual({
+					name: "solo",
+					text: expect.any(String),
+					seq: expect.any(Number),
+				});
+				// The whole point: no ANSI escape bytes left in a JSON field a script would parse -
+				// already covered directly in logger.spec.ts, checked here too since this is the actual
+				// CLI flag a user/script would run. Built from a code
 				// point, not a literal \x1b, since biome's noControlCharactersInRegex rule (correctly)
 				// disallows a raw control character inside a regex literal.
 				expect(line.text.includes(String.fromCharCode(0x1b))).toBe(false);

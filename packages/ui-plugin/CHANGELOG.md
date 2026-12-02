@@ -5,6 +5,18 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project is pre-1.0, so backwards-incompatible changes can land in a
 minor version bump.
 
+## [Unreleased]
+
+Requires `@aip-tech/braid` 0.11.0 or later.
+
+### Changed
+
+- The log pane follows on from exactly where its history ends, and
+  resumes after the last line it showed when the connection drops,
+  using braid's line numbers. It no longer guesses which replayed lines
+  it has already shown by comparing their text, so a run of identical
+  lines is never dropped and nothing is shown twice.
+
 ## [0.7.0] - 2026-10-22
 
 Requires `@aip-tech/braid` 0.10.0 or later, and must be upgraded together
