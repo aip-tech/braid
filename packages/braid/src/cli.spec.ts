@@ -1697,6 +1697,7 @@ describe("runCli, with a stand-in daemon client", () => {
 					cpu: 2.5,
 					memory: 3 * 1024 * 1024,
 					restartCount: 1,
+					ports: [3000, 9229],
 				},
 				{ name: "worker", pid: 20, alive: false },
 				{ name: "cron", pid: undefined, alive: false },
@@ -1704,7 +1705,7 @@ describe("runCli, with a stand-in daemon client", () => {
 		});
 		expect(await runCli(["status"], tmpDir, { connect })).toBe(0);
 		expect(logged).toEqual([
-			"● api  pid 11  running  cpu 2.5%  mem 3.0 MB  restarts 1  up 0s",
+			"● api  pid 11  running  cpu 2.5%  mem 3.0 MB  restarts 1  up 0s  ports 3000, 9229",
 			"○ worker  pid 20  stopped",
 			"○ cron  not started",
 		]);

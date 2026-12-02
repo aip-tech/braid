@@ -17,6 +17,7 @@ export type WorkerSnapshot = {
 	cpu?: number;
 	memory?: number;
 	restartCount: number;
+	ports?: number[];
 	url?: string;
 };
 

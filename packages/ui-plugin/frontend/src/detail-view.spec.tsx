@@ -412,3 +412,35 @@ describe("DetailView url", () => {
 		expect(renderDetail().querySelector(".process-url")).toBeNull();
 	});
 });
+
+describe("DetailView ports", () => {
+	function renderDetail(ports?: number[]) {
+		act(() =>
+			render(
+				<DetailView
+					name="api"
+					process={makeProcess({ ports })}
+					statusLoaded={true}
+					history={[]}
+					pending={new Set()}
+					rowErrors={new Map()}
+					onAction={() => {}}
+				/>,
+				container,
+			),
+		);
+		return container.querySelector(".detail-meta") as HTMLElement;
+	}
+
+	it("lists the ports in the process's details", () => {
+		expect(renderDetail([3000, 9229]).textContent).toContain(
+			"Ports :3000 :9229",
+		);
+	});
+
+	it("leaves ports out when none are known", () => {
+		expect(renderDetail().textContent).not.toContain("Ports");
+		// Nothing before PID - not even a stray "0" from an empty list's length.
+		expect(renderDetail([]).textContent).toMatch(/^PID/);
+	});
+});

@@ -19,7 +19,15 @@ export type ProcessStatus = {
 	restartCount?: number;
 	/** The process's own `url` from its config, if it set one - where to open it. */
 	url?: string;
+	/** The TCP ports the app's process tree is listening on. Absent until the daemon has looked,
+	 *  while stopped, on Windows, and from a braid daemon older than 0.11. */
+	ports?: number[];
 };
+
+/** Ports as the dashboard shows them: `:3000 :9229`. */
+export function formatPorts(ports: number[]): string {
+	return ports.map((port) => `:${port}`).join(" ");
+}
 
 /**
  * `url` if it's an http(s) address, safe to put in a link; otherwise undefined. A config value is
