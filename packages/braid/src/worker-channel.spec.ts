@@ -72,8 +72,11 @@ describe("createWorkerSpawner", () => {
 		)?.pid;
 
 	it("delivers every output line before the exit report, and the report before gone", async () => {
+		// process.exitCode, not process.exit(): on Linux, an app's stderr is a socket whose buffer
+		// holds only about 170 short writes, and process.exit() throws away whatever Node is still
+		// holding beyond that whenever the reader falls behind.
 		spawnApp(
-			"for (let i = 0; i < 200; i++) console.error('line ' + i); process.exit(1)",
+			"for (let i = 0; i < 200; i++) console.error('line ' + i); process.exitCode = 1",
 		);
 		await waitFor(gone);
 		const lines = events.filter((event) => event.type === "output");
